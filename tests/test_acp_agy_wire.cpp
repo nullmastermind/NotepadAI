@@ -245,7 +245,62 @@ private slots:
     void catchUp_listFails_commandNoLongerPendingWork();
     void askQuestion_pendingAtTurnEnd_isNotBackgroundWork_andTheNextPromptAnswersIt();
     void catchUp_replayedPendingQuestion_isNotLeftRunning();
+    void catchUp_armedEarlier_neverLoadsWhileAQuestionAwaitsItsAnswer();
 };
+
+void TestAcpAgyWire::catchUp_armedEarlier_neverLoadsWhileAQuestionAwaitsItsAnswer()
+{
+    // A command left running armed the catch-up; a later turn ends on a
+    // question. agy answers a pending ask_question only from the session state
+    // it asked in: a session/load resets it, so the user's answer would become
+    // an ordinary message and the model would ask again (agy 1.5.10 log:
+    // "Sending user message" instead of "Responding to pending ask_question").
+    Session s;
+    s.enableCatchUp();
+    const int first = s.prompt(QStringLiteral("start ping in the background"));
+    s.push(kPingStart);
+    s.push(kStartedText);
+    s.endPrompt(first);
+    QTRY_VERIFY(!s.model->isProcessing());
+    QVERIFY(s.conn.catchUpArmed());
+    QJsonObject req = s.waitRequest("session/list");
+    QVERIFY(!req.isEmpty());
+    s.answer(req, s.listResult(QStringLiteral("2026-11-16T04:29:50Z"))); // baseline
+
+    // Next prompt: the catch-up loads in front of it (nothing new yet).
+    s.conn.sendPrompt(QStringLiteral("now ask me"), {});
+    const QJsonObject load = s.waitRequest("session/load");
+    QVERIFY(!load.isEmpty());
+    for (const char *u : {kUserPrompt, kPingReplayedRunning, kStartedText})
+        s.push(u);
+    s.answer(load, QJsonObject{{QStringLiteral("sessionId"), QStringLiteral("s1")}});
+    const QJsonObject second = s.waitRequest("session/prompt");
+    QVERIFY(!second.isEmpty());
+    s.push(kAskStart);
+    s.push(kAskPending);
+    s.push(kAskText);
+    s.endPrompt(second.value(QStringLiteral("id")).toInt());
+    QTRY_VERIFY(!s.model->isProcessing());
+    QVERIFY(s.conn.catchUpArmed()); // the ping still runs
+
+    // agy's update time moves (it recorded the question): no load.
+    req = s.waitRequest("session/list");
+    QVERIFY(!req.isEmpty());
+    s.answer(req, s.listResult(QStringLiteral("2026-11-16T04:31:10Z")));
+    QTest::qWait(50);
+    QVERIFY2(s.takeRequest("session/load").isEmpty(), "no session/load while a question awaits its answer");
+
+    // The answer goes out at once, with no load in front of it.
+    s.conn.sendPrompt(QStringLiteral("2"), {});
+    QVERIFY(s.takeRequest("session/load").isEmpty());
+    const QJsonObject answer = s.takeRequest("session/prompt");
+    QVERIFY(!answer.isEmpty());
+    s.push(kAskAnswering);
+    s.push(kAskAnswered);
+    s.endPrompt(answer.value(QStringLiteral("id")).toInt());
+    QTRY_VERIFY(!s.model->isProcessing());
+    QCOMPARE(s.call("call_ask").status, QStringLiteral("completed"));
+}
 
 void TestAcpAgyWire::askQuestion_pendingAtTurnEnd_isNotBackgroundWork_andTheNextPromptAnswersIt()
 {

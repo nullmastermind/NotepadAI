@@ -1964,6 +1964,14 @@ void AcpConnection::markOpenToolCallsBackgrounded()
     }
 }
 
+bool AcpConnection::questionAwaitsAnswer() const
+{
+    // m_toolStatus holds only calls since the last prompt (plus ones left
+    // running), a handful; this runs on a catch-up's load decision only.
+    return std::any_of(m_toolStatus.cbegin(), m_toolStatus.cend(),
+                       [](const QString &status) { return toolCallNotStarted(status); });
+}
+
 bool AcpConnection::catchUpSupported() const
 {
     return m_capabilities.sessionLoad && m_capabilities.sessionList;
@@ -2103,6 +2111,18 @@ void AcpConnection::runCatchUpLoad(std::function<void()> then)
         m_catchUp.afterLoad.append(std::move(then));
     if (m_catchUp.loadInFlight)
         return;
+    if (questionAwaitsAnswer()) {
+        // agy answers a pending ask_question only from the session state it
+        // asked in: a session/load resets it, so the user's answer would arrive
+        // as an ordinary message and the model would ask again. Nothing is
+        // missed: agy does not wake the model while it waits, and the answer's
+        // own turn streams what follows.
+        appendDebugLog(QStringLiteral("catch-up: load skipped, a question awaits its answer"));
+        const auto callbacks = std::exchange(m_catchUp.afterLoad, {});
+        for (const auto &cb : callbacks)
+            cb();
+        return;
+    }
     m_catchUp.loadInFlight = true;
     m_catchUp.replay.clear();
     QJsonObject params;

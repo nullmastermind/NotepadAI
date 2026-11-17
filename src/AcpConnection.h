@@ -462,6 +462,9 @@ private:
     // Left-running calls count as background work only while a catch-up
     // watches them: nothing else would ever report their end.
     bool watchesLeftRunning() const { return m_catchUp.armed && !m_leftRunning.isEmpty(); }
+    // A call since the last prompt whose last status is `pending`: agy's
+    // ask_question waiting for the user's next prompt. No catch-up loads then.
+    bool questionAwaitsAnswer() const;
     void noteWakeReplyArrived(const QJsonObject &update);
     void clearWakeReplyDue();
     QVector<AcpProtocol::AcpBackgroundTask> m_liveAsyncTasks; // spawn order; a handful at most
