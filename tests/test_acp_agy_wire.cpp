@@ -40,6 +40,7 @@ public:
     void kill() override { m_running = false; }
     bool isRunning() const override { return m_running; }
     void pushStdout(const QByteArray &chunk) { emit readyReadStdout(chunk); }
+    void emitStarted() { emit started(); } // the connection sends initialize
 
 private:
     bool m_running = false;
@@ -88,6 +89,42 @@ const char *kAskAnswering = R"({"sessionUpdate":"tool_call_update","toolCallId":
 const char *kAskAnswered = R"({"sessionUpdate":"tool_call_update","toolCallId":"call_ask","name":"ask_question","status":"completed","kind":"other","title":"Run ask_question"})";
 const char *kBlueText = R"({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Blue."}})";
 const QString kAskQuestionText = QStringLiteral("\nWhich colour do you prefer?\n- [1] red\n- [2] blue\n");
+
+// agy 1.5.10 initialize result (models, auth methods trimmed).
+const char *kAgyInitialize = R"({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"load_session":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{}},"auth":{"logout":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true}}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.10"}})";
+// An agent without agy's system-prompt addition.
+const char *kPlainInitialize = R"({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"list":{}}},"agentInfo":{"name":"other","version":"1"}})";
+
+// The session/new params a fresh connection sends after `initResult`.
+QJsonObject sessionNewParams(const char *initResult, bool grillMe)
+{
+    AcpConnection conn;
+    auto *channel = new RecordingChannel(&conn);
+    conn.attachChannelForTest(channel);
+    channel->start();
+    if (grillMe)
+        conn.setMcpServers(QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("grill_me")}}});
+    channel->emitStarted();
+    const QJsonObject init = QJsonDocument::fromJson(channel->written.split('\n').value(0)).object();
+    if (init.value(QStringLiteral("method")).toString() != QLatin1String("initialize"))
+        return {};
+    channel->written.clear();
+    channel->pushStdout(QByteArrayLiteral(R"({"jsonrpc":"2.0","id":)")
+                        + QByteArray::number(init.value(QStringLiteral("id")).toInt())
+                        + QByteArrayLiteral(R"(,"result":)") + QByteArray(initResult) + "}\n");
+    for (const QByteArray &line : channel->written.split('\n')) {
+        const QJsonObject o = QJsonDocument::fromJson(line).object();
+        if (o.value(QStringLiteral("method")).toString() == QLatin1String("session/new"))
+            return o.value(QStringLiteral("params")).toObject();
+    }
+    return {};
+}
+
+QString agySystemPromptAppend(const QJsonObject &params)
+{
+    return params.value(QStringLiteral("_meta")).toObject().value(QStringLiteral("antigravity")).toObject()
+        .value(QStringLiteral("systemPrompt")).toObject().value(QStringLiteral("append")).toString();
+}
 
 QJsonObject obj(const char *json)
 {
@@ -246,7 +283,53 @@ private slots:
     void askQuestion_pendingAtTurnEnd_isNotBackgroundWork_andTheNextPromptAnswersIt();
     void catchUp_replayedPendingQuestion_isNotLeftRunning();
     void catchUp_armedEarlier_neverLoadsWhileAQuestionAwaitsItsAnswer();
+    void sessionNew_keepsAgyOffItsAskQuestionTool();
+    void catchUpLoad_keepsAgyOffItsAskQuestionTool();
 };
+
+void TestAcpAgyWire::sessionNew_keepsAgyOffItsAskQuestionTool()
+{
+    QVERIFY(AcpProtocol::parseAgentCapabilities(obj(kAgyInitialize)).antigravitySystemPromptAppend);
+    QVERIFY(!AcpProtocol::parseAgentCapabilities(obj(kPlainInitialize)).antigravitySystemPromptAppend);
+
+    // Default for agy: no grill_me, every question in plain text.
+    QJsonObject params = sessionNewParams(kAgyInitialize, false);
+    QVERIFY(!params.isEmpty());
+    QString append = agySystemPromptAppend(params);
+    QVERIFY2(append.contains(QStringLiteral("never call ask_question")), qPrintable(append));
+    QVERIFY(append.contains(QStringLiteral("plain text")));
+    QVERIFY(!append.contains(QStringLiteral("grill_me")));
+
+    // grill_me turned on for agy: question rounds go there.
+    params = sessionNewParams(kAgyInitialize, true);
+    append = agySystemPromptAppend(params);
+    QVERIFY(append.contains(QStringLiteral("never call ask_question")));
+    QVERIFY(append.contains(QStringLiteral("grill_me")));
+
+    // Agents that do not offer it get no antigravity _meta.
+    params = sessionNewParams(kPlainInitialize, false);
+    QVERIFY(!params.isEmpty());
+    QVERIFY(!params.value(QStringLiteral("_meta")).toObject().contains(QStringLiteral("antigravity")));
+}
+
+void TestAcpAgyWire::catchUpLoad_keepsAgyOffItsAskQuestionTool()
+{
+    // A load restarts agy's session from its own params: they carry it too.
+    Session s;
+    s.enableCatchUp();
+    AcpProtocol::AcpCapabilities caps = AcpProtocol::parseAgentCapabilities(obj(kAgyInitialize));
+    s.conn.setCapabilitiesForTest(caps);
+    const int id = s.prompt(QStringLiteral("start ping in the background"));
+    s.push(kPingStart);
+    s.endPrompt(id);
+    QTRY_VERIFY(!s.model->isProcessing());
+    QVERIFY(s.conn.catchUpArmed());
+    s.conn.sendPrompt(QStringLiteral("next"), {});
+    const QJsonObject load = s.waitRequest("session/load");
+    QVERIFY(!load.isEmpty());
+    QVERIFY(agySystemPromptAppend(load.value(QStringLiteral("params")).toObject())
+                .contains(QStringLiteral("never call ask_question")));
+}
 
 void TestAcpAgyWire::catchUp_armedEarlier_neverLoadsWhileAQuestionAwaitsItsAnswer()
 {

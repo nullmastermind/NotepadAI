@@ -244,6 +244,9 @@ struct AcpCapabilities
     // `agentCapabilities.sessionCapabilities.list`: session/list answers with
     // each session's `updatedAt` (the catch-up poll, see AcpCatchUp).
     bool sessionList{false};
+    // `agentCapabilities._meta.antigravity.systemPrompt.append` (agy acp):
+    // session/new, /resume and /load take `_meta.antigravity.systemPrompt.append`.
+    bool antigravitySystemPromptAppend{false};
 };
 
 // initialize result -> capabilities. Spec key `agentCapabilities` (loadSession,
@@ -393,6 +396,14 @@ QJsonObject clientCapabilitiesMeta();
 // starts it with `--name <name>` (the name ListAgents shows). Empty name ->
 // empty object (send no `_meta`).
 QJsonObject sessionNameMeta(const QString &name);
+// Antigravity (`agy acp`) session `_meta` that keeps the model off agy's own
+// ask_question tool (ADR 0001: one question channel; agy has no setting to
+// remove a tool, so its system prompt says so). A pending ask_question binds
+// the user's next prompt to it in agy's memory, which a session/load drops.
+// With `questionForms` (grill_me attached) question rounds go to grill_me,
+// else every question is plain text. Tested live (agy 1.5.10): the model asks
+// in text even when the user asks it to use ask_question.
+QJsonObject antigravitySessionMeta(bool questionForms);
 // The live rename: `/rename <name>` (claude-agent-acp advertises it).
 QString renameCommandText(const QString &name);
 

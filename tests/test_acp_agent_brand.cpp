@@ -32,6 +32,7 @@ private slots:
     void explicitBrandKey_winsOverDetection();
     void customIconPath_hasNoBrand();
     void brandKeys_areKnown();
+    void antigravity_questionFormsOffByDefault();
 };
 
 namespace {
@@ -141,6 +142,27 @@ void TestAcpAgentBrand::brandKeys_areKnown()
     QCOMPARE(keys, expected);
     QVERIFY(!isAcpAgentBrandKey(QString()));
     QVERIFY(!isAcpAgentBrandKey(QStringLiteral("gemini")));
+}
+
+void TestAcpAgentBrand::antigravity_questionFormsOffByDefault()
+{
+    const QString uuidId = QStringLiteral("user:d85785b0-bef3-497b-952d-e3c4ae7bb10a");
+    // The definition as the user's settings hold it.
+    const AcpAgentDefinition agy = makeDef(uuidId, QStringLiteral("Antigravity"),
+        QStringLiteral("C:\\Users\\u\\AppData\\Local\\agy\\bin\\agy.exe"), {QStringLiteral("acp")});
+    QVERIFY(isAntigravityAgent(agy));
+    QVERIFY(!defaultQuestionForms(agy));
+    QVERIFY(isAntigravityAgent(makeDef(uuidId, QStringLiteral("Work"), QStringLiteral("agy"), {QStringLiteral("acp")})));
+    QVERIFY(isAntigravityAgent(makeDef(uuidId, QStringLiteral("Anti Gravity"), QStringLiteral("run"), {})));
+    QVERIFY(detectAcpAgentBrand(agy).isEmpty()); // no bundled mark
+
+    for (const AcpAgentDefinition &other :
+         {makeDef(QStringLiteral("builtin:claude-code"), QStringLiteral("Claude Code"), QStringLiteral("npx"), {}),
+          makeDef(uuidId, QStringLiteral("Legacy"), QStringLiteral("legacy-acp"), {}),
+          makeDef(uuidId, QStringLiteral("Agyle"), QStringLiteral("agyle"), {})}) {
+        QVERIFY2(!isAntigravityAgent(other), qPrintable(other.name));
+        QVERIFY(defaultQuestionForms(other));
+    }
 }
 
 QTEST_MAIN(TestAcpAgentBrand)

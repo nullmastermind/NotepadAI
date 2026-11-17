@@ -500,7 +500,7 @@ void AcpConnection::sendNewSession()
     // ACP requires `mcpServers` as an array — strict (Zod) agents reject the
     // request with "expected array, received undefined" if the key is absent.
     params.insert(QStringLiteral("mcpServers"), m_mcpServers);
-    insertSessionNameMeta(params);
+    insertSessionMeta(params);
 
     sendRequest(AcpProtocol::kMethodSessionNew, params,
                 [this](const QJsonValue &result, const QJsonValue &error) {
@@ -514,8 +514,16 @@ void AcpConnection::sendNewSession()
                 });
 }
 
-void AcpConnection::insertSessionNameMeta(QJsonObject &params) const
+void AcpConnection::insertSessionMeta(QJsonObject &params) const
 {
+    // agy says it takes a system-prompt addition (initialize _meta): keep its
+    // model off ask_question. Sent on every session/new, /resume and /load:
+    // each one sets it again, none adds a copy (measured with inputTokens).
+    if (m_capabilities.antigravitySystemPromptAppend) {
+        params.insert(QStringLiteral("_meta"),
+                      AcpProtocol::antigravitySessionMeta(hasMcpServer(QLatin1String(GrillMeForm::kServerName))));
+        return;
+    }
     // Other agents never see the Claude Code option.
     // Same detection as AcpSwitchAgent::isClaudeCodeAgent (not linked here).
     if (m_sessionName.isEmpty() || detectAcpAgentBrand(m_agent) != QLatin1String("claude-code"))
@@ -536,7 +544,7 @@ void AcpConnection::sendResumeSession()
     params.insert(QStringLiteral("sessionId"), m_resumeSessionId);
     params.insert(QStringLiteral("cwd"), m_workingDir);
     params.insert(QStringLiteral("mcpServers"), m_mcpServers);
-    insertSessionNameMeta(params);
+    insertSessionMeta(params);
 
     sendRequest(AcpProtocol::kMethodSessionResume, params,
                 [this](const QJsonValue &result, const QJsonValue &error) {
@@ -2129,6 +2137,7 @@ void AcpConnection::runCatchUpLoad(std::function<void()> then)
     params.insert(QStringLiteral("sessionId"), m_sessionId);
     params.insert(QStringLiteral("cwd"), m_workingDir);
     params.insert(QStringLiteral("mcpServers"), m_mcpServers);
+    insertSessionMeta(params); // a load restarts agy's session from this request
     sendRequest(AcpProtocol::kMethodSessionLoad, params,
                 [this](const QJsonValue &, const QJsonValue &error) {
                     m_catchUp.loadInFlight = false;

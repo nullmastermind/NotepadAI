@@ -293,7 +293,9 @@ private:
     void sendInitialize();
     void sendNewSession();
     void sendResumeSession();
-    void insertSessionNameMeta(QJsonObject &params) const;
+    // `_meta` for session/new, /resume and the catch-up's /load: the Claude
+    // Code session name, or agy's system-prompt addition (antigravitySessionMeta).
+    void insertSessionMeta(QJsonObject &params) const;
     // Shared tail of session/new and session/resume: catalogs, initialized(),
     // flush of prompts queued meanwhile.
     void finishSessionSetup(const QJsonObject &result, const char *method);

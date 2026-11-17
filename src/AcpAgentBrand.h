@@ -113,13 +113,9 @@ inline bool containsSquashed(QStringView hay, QLatin1String needle)
     return false;
 }
 
-} // namespace acpagentbrand_detail
-
-// Brand guessed from id, name, command and args. Empty when nothing matches.
-inline QString detectAcpAgentBrand(const AcpAgentDefinition &def)
+// id, name, command and args, lower-cased and space-joined.
+inline QString definitionHaystack(const AcpAgentDefinition &def)
 {
-    using namespace acpagentbrand_detail;
-
     qsizetype len = def.id.size() + def.name.size() + def.command.size() + 3;
     for (const QString &arg : def.args) {
         len += arg.size() + 1;
@@ -135,7 +131,34 @@ inline QString detectAcpAgentBrand(const AcpAgentDefinition &def)
         hay += QLatin1Char(' ');
         hay += arg;
     }
-    hay = std::move(hay).toLower();
+    return std::move(hay).toLower();
+}
+
+} // namespace acpagentbrand_detail
+
+// Antigravity CLI (`agy acp`): "agy" as a whole token or "antigravity" in the
+// definition. Not a bundled mark (no icon): it only picks defaults.
+inline bool isAntigravityAgent(const AcpAgentDefinition &def)
+{
+    using namespace acpagentbrand_detail;
+    const QString hay = definitionHaystack(def);
+    return hasToken(hay, QLatin1String("agy")) || containsSquashed(hay, QLatin1String("antigravity"));
+}
+
+// "Question forms (grill_me)" for a new definition: off for agy, which asks
+// in plain text by default (its own ask_question is kept off through its system
+// prompt, see AcpProtocol::antigravitySessionMeta); on for the others.
+inline bool defaultQuestionForms(const AcpAgentDefinition &def)
+{
+    return !isAntigravityAgent(def);
+}
+
+// Brand guessed from id, name, command and args. Empty when nothing matches.
+inline QString detectAcpAgentBrand(const AcpAgentDefinition &def)
+{
+    using namespace acpagentbrand_detail;
+
+    const QString hay = definitionHaystack(def);
 
     if (hay.contains(QLatin1String("claude"))) {
         return QStringLiteral("claude-code");

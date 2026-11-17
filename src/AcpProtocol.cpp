@@ -50,6 +50,14 @@ AcpCapabilities parseAgentCapabilities(const QJsonObject &initializeResult)
     const QJsonObject sessionCaps = caps.value(QStringLiteral("sessionCapabilities")).toObject();
     out.sessionResume = sessionCaps.value(QStringLiteral("resume")).isObject();
     out.sessionList = sessionCaps.value(QStringLiteral("list")).isObject();
+    out.antigravitySystemPromptAppend = caps.value(QStringLiteral("_meta"))
+                                            .toObject()
+                                            .value(QStringLiteral("antigravity"))
+                                            .toObject()
+                                            .value(QStringLiteral("systemPrompt"))
+                                            .toObject()
+                                            .value(QStringLiteral("append"))
+                                            .toBool();
     return out;
 }
 
@@ -741,6 +749,26 @@ QJsonObject clientCapabilitiesMeta()
     jetbrains.insert(QStringLiteral("air"), air);
     QJsonObject meta;
     meta.insert(QStringLiteral("jetbrains"), jetbrains);
+    return meta;
+}
+
+QJsonObject antigravitySessionMeta(bool questionForms)
+{
+    QString text = QStringLiteral(
+        "This client cannot show the ask_question tool: never call ask_question. When you need "
+        "something from the user, write the question in your reply as plain text and end your turn; "
+        "the user's next message is the answer.");
+    if (questionForms) {
+        text += QStringLiteral(
+            " For a question round a skill or instruction asks for (grilling, brainstorming, spec "
+            "interview, plan review), use the grill_me MCP tool `ask` instead.");
+    }
+    QJsonObject systemPrompt;
+    systemPrompt.insert(QStringLiteral("append"), text);
+    QJsonObject antigravity;
+    antigravity.insert(QStringLiteral("systemPrompt"), systemPrompt);
+    QJsonObject meta;
+    meta.insert(QStringLiteral("antigravity"), antigravity);
     return meta;
 }
 

@@ -406,7 +406,8 @@ QList<Arg> agentFieldArgs(bool adding)
                                 QStringLiteral("empty (automatic), a bundled mark (claude-code, codex, opencode, "
                                                "oh-my-pi, pi) or an image file")),
             Registrar::optional(QStringLiteral("questionForms"), ArgType::Bool,
-                                QStringLiteral("attach the grill_me question-form tool; default true"))};
+                                QStringLiteral("attach the grill_me question-form tool; a new agent defaults to "
+                                               "true, false for Antigravity (agy)"))};
 }
 
 QJsonArray templatesJson(const GoalAgentSettings &s)
@@ -1182,6 +1183,8 @@ void Registrar::ai()
                 ctx.fail(400, error);
                 return;
             }
+            if (!ctx.has(QStringLiteral("questionForms")))
+                def.interactiveQuestions = defaultQuestionForms(def); // off for agy
             if (!registry->addAgent(def)) {
                 ctx.fail(422, QStringLiteral("the agent could not be added"));
                 return;

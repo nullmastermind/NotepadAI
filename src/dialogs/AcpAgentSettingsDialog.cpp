@@ -284,6 +284,10 @@ public:
 
         m_interactiveCheck = new QCheckBox(tr("Question forms (grill_me)"), this);
         m_interactiveCheck->setChecked(def->interactiveQuestions);
+        // A new agent's box follows the default for what is typed (off for
+        // agy) until the user clicks it.
+        m_questionFormsFollowDefault = def->command.isEmpty();
+        connect(m_interactiveCheck, &QCheckBox::clicked, this, [this]() { m_questionFormsFollowDefault = false; });
         m_interactiveCheck->setToolTip(tr("Let the agent put question rounds (grilling, brainstorming, plan reviews) to you as forms "
                                           "in the chat through the grill_me tool. Applies to new sessions."));
         m_form->addRow(QString(), m_interactiveCheck);
@@ -411,6 +415,8 @@ private:
         m_iconCombo->setItemText(0, brand.isEmpty() ? tr("Automatic")
                                                     : tr("Automatic (%1)").arg(brand));
         m_iconCombo->setItemIcon(0, acpAgentBrandIcon(key, palette()));
+        if (m_questionFormsFollowDefault)
+            m_interactiveCheck->setChecked(defaultQuestionForms(probe));
     }
 
     void updateCustomPreview()
@@ -436,6 +442,7 @@ private:
     QLineEdit *m_nameEdit = nullptr;
     QComboBox *m_iconCombo = nullptr;
     QCheckBox *m_interactiveCheck = nullptr;
+    bool m_questionFormsFollowDefault = false;
     QWidget *m_iconPathRow = nullptr;
     QLineEdit *m_iconPathEdit = nullptr;
     QLineEdit *m_commandEdit = nullptr;
