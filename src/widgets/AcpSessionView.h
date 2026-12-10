@@ -252,6 +252,7 @@ private slots:
     void onGoalJudgeTurnRemoved(const QVector<int> &messageIndices,
                                 const QStringList &toolCallIds);
     void onPermissionRequested(const AcpProtocol::AcpPermissionRequest &req);
+    void onPermissionRequestClosed(const QString &requestId);
     void onRequestFailed(const QString &message);
     void onErrorOccurred(AcpErrorClassifier::AcpErrorKind kind, const QString &friendly);
     // Session set up (new or resumed): sends a restored session's parked prompt.
@@ -614,6 +615,10 @@ private:
     AcpPlanWidget *m_planWidget = nullptr;
     QPointer<AcpMessageWidget> m_activeThought;
     QPointer<AcpPermissionPrompt> m_activePermissionPrompt;
+    // Every prompt still on screen, by request id (connection-side cancels
+    // remove them, see onPermissionRequestClosed).
+    QHash<QString, QPointer<AcpPermissionPrompt>> m_permissionPrompts;
+    void dropPermissionPrompt(const QString &requestId, AcpPermissionPrompt *prompt);
 
     // At most one pending form per session; settled forms stay in the
     // transcript as standalone widgets (never model entries).

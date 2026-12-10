@@ -230,6 +230,15 @@ void AcpSessionModel::setSessionName(const QString &name)
     emit sessionNameChanged(m_sessionName);
 }
 
+void AcpSessionModel::onSessionTitleChanged(const QString &title)
+{
+    if (m_agentTitle == title)
+        return;
+    m_agentTitle = title;
+    schedulePersistIfNeeded();
+    emit agentTitleChanged(m_agentTitle);
+}
+
 void AcpSessionModel::setPrewalkModel(const QString &model)
 {
     if (m_prewalkModel == model)
@@ -292,6 +301,7 @@ void AcpSessionModel::loadFromDisk()
     }
     m_userSent = obj.value(QStringLiteral("userSent")).toBool(false);
     m_sessionName = obj.value(QStringLiteral("sessionName")).toString();
+    m_agentTitle = obj.value(QStringLiteral("agentTitle")).toString();
     if (const QJsonValue prewalk = obj.value(QStringLiteral("prewalkModel")); prewalk.isString())
         m_prewalkModel = prewalk.toString();
     const QJsonObject meta = obj.value(QStringLiteral("agentMeta")).toObject();
@@ -386,6 +396,8 @@ void AcpSessionModel::loadFromDisk()
         tc.backgrounded = to.value(QStringLiteral("backgrounded")).toBool(false);
         tc.durationMs = static_cast<qint64>(to.value(QStringLiteral("durationMs")).toDouble(-1));
         tc.parentToolCallId = to.value(QStringLiteral("parentToolCallId")).toString();
+        if (const QJsonValue review = to.value(QStringLiteral("autoReview")); review.isObject())
+            tc.autoReview = AcpProtocol::autoReviewFromJson(review.toObject());
         if (!tc.id.isEmpty()) {
             m_toolCalls.insert(tc.id, tc);
             if (tc.groupId > m_currentGroupId) {
@@ -453,6 +465,8 @@ QJsonObject AcpSessionModel::toHistoryJson() const
     }
     if (!m_sessionName.isEmpty())
         obj.insert(QStringLiteral("sessionName"), m_sessionName);
+    if (!m_agentTitle.isEmpty())
+        obj.insert(QStringLiteral("agentTitle"), m_agentTitle);
     if (m_prewalkModel)
         obj.insert(QStringLiteral("prewalkModel"), *m_prewalkModel);
     // Prewalk switched: record the selection the session goes back to. Copies
@@ -523,6 +537,9 @@ QJsonObject AcpSessionModel::toHistoryJson() const
         }
         if (!tc.parentToolCallId.isEmpty()) {
             to.insert(QStringLiteral("parentToolCallId"), tc.parentToolCallId);
+        }
+        if (tc.autoReview) {
+            to.insert(QStringLiteral("autoReview"), AcpProtocol::autoReviewToJson(*tc.autoReview));
         }
         if (const auto children = m_subagentChildren.constFind(tc.id);
             children != m_subagentChildren.constEnd() && !children->isEmpty()) {
@@ -893,12 +910,18 @@ void AcpSessionModel::settleAsyncSubagents()
 
 void AcpSessionModel::onToolCallReceived(const AcpToolCall &tc)
 {
-    // A re-sent tool_call without the meta keeps the attribution it had.
+    // A re-sent tool_call without the meta keeps the attribution (and the
+    // Auto review) it had.
     QString parentToolCallId = tc.parentToolCallId;
-    if (parentToolCallId.isEmpty()) {
+    std::optional<AcpProtocol::AcpAutoReview> autoReview = tc.autoReview;
+    if (parentToolCallId.isEmpty() || !autoReview) {
         const auto prior = m_toolCalls.constFind(tc.id);
-        if (prior != m_toolCalls.constEnd())
-            parentToolCallId = prior->parentToolCallId;
+        if (prior != m_toolCalls.constEnd()) {
+            if (parentToolCallId.isEmpty())
+                parentToolCallId = prior->parentToolCallId;
+            if (!autoReview)
+                autoReview = prior->autoReview;
+        }
     }
     const bool subagentChild = !parentToolCallId.isEmpty();
     // A tool-call card is a new timeline peer — close any active streaming
@@ -912,6 +935,7 @@ void AcpSessionModel::onToolCallReceived(const AcpToolCall &tc)
 
     AcpToolCall copy = tc;
     copy.parentToolCallId = parentToolCallId;
+    copy.autoReview = std::move(autoReview);
     copy.groupId = m_currentGroupId;
     if (!AcpProtocol::toolCallStatusIsTerminal(copy.status)) {
         copy.startedAtMs = QDateTime::currentMSecsSinceEpoch();
@@ -980,6 +1004,7 @@ void AcpSessionModel::onToolCallUpdated(const AcpToolCallUpdate &update)
         if (update.rawOutput.has_value()) {
             tc.rawOutput = *update.rawOutput;
         }
+        tc.autoReview = update.autoReview;
         tc.content = AcpProtocol::ensureDiffContent(tc.content, tc.rawInput, tc.rawOutput);
         if (update.terminalOutputDelta.has_value()) {
             AcpProtocol::appendToolCallTextDelta(tc.content, *update.terminalOutputDelta);
@@ -1037,6 +1062,9 @@ void AcpSessionModel::onToolCallUpdated(const AcpToolCallUpdate &update)
         AcpProtocol::injectToolCallPath(it.value().rawInput, QJsonArray{});
         if (update.rawOutput.has_value()) {
             it.value().rawOutput = *update.rawOutput;
+        }
+        if (update.autoReview.has_value()) {
+            it.value().autoReview = update.autoReview;
         }
         it.value().content = AcpProtocol::ensureDiffContent(
             it.value().content, it.value().rawInput, it.value().rawOutput);

@@ -552,6 +552,8 @@ void AcpAgentManager::wireConnectionToModel(AcpConnection *conn, AcpSessionModel
             model, &AcpSessionModel::onToolCallUpdated);
     connect(conn, &AcpConnection::planReceived,
             model, &AcpSessionModel::onPlanReceived);
+    connect(conn, &AcpConnection::sessionTitleChanged,
+            model, &AcpSessionModel::onSessionTitleChanged);
     connect(conn, &AcpConnection::availableCommandsUpdated,
             model, &AcpSessionModel::onAvailableCommandsUpdated);
     connect(conn, &AcpConnection::currentModeChanged,

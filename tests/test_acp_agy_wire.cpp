@@ -12,18 +12,21 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
 #include <QTemporaryDir>
 
 #include <memory>
+#include <optional>
 
 #include "AcpCatchUp.h"
 #include "AcpConnection.h"
+#include "AcpPermissionPrompt.h"
 #include "AcpProtocol.h"
 #include "AcpSessionModel.h"
 #include "AcpToolCallCard.h"
 #include "IAcpProcessChannel.h"
 
-// Antigravity CLI (`agy acp`, 1.5.9) wire, replayed through AcpConnection into
+// Antigravity CLI (`agy acp`, 1.5.9 - 1.5.28) wire, replayed through AcpConnection into
 // AcpSessionModel. Frames are the captured ones with the workspace path
 // shortened to D:\w; agy sends `locations` / diff paths as "/D:/w/..." once a
 // call completes, PascalCase rawInput keys, and both `name` and `title`.
@@ -34,10 +37,24 @@ class RecordingChannel : public IAcpProcessChannel
 {
 public:
     QByteArray written;
+    // Outlive the connection (it deletes this channel): what its destructor wrote.
+    QByteArray *sink = nullptr;
+    bool *shutDown = nullptr;
     explicit RecordingChannel(QObject *parent = nullptr) : IAcpProcessChannel(parent) {}
     void start() override { m_running = true; }
-    void write(const QByteArray &bytes) override { written.append(bytes); }
+    void write(const QByteArray &bytes) override
+    {
+        written.append(bytes);
+        if (sink)
+            sink->append(bytes);
+    }
     void kill() override { m_running = false; }
+    void shutdown() override
+    {
+        if (shutDown)
+            *shutDown = true;
+        m_running = false;
+    }
     bool isRunning() const override { return m_running; }
     void pushStdout(const QByteArray &chunk) { emit readyReadStdout(chunk); }
     void emitStarted() { emit started(); } // the connection sends initialize
@@ -90,8 +107,27 @@ const char *kAskAnswered = R"({"sessionUpdate":"tool_call_update","toolCallId":"
 const char *kBlueText = R"({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Blue."}})";
 const QString kAskQuestionText = QStringLiteral("\nWhich colour do you prefer?\n- [1] red\n- [2] blue\n");
 
-// agy 1.5.10 initialize result (models, auth methods trimmed).
-const char *kAgyInitialize = R"({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"load_session":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{}},"auth":{"logout":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true}}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.10"}})";
+// agy 1.5.28 initialize result (models, auth methods trimmed).
+const char *kAgyInitialize = R"({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"load_session":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"session_capabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"mcpCapabilities":{"http":true},"mcp_capabilities":{"http":true},"auth":{"logout":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true},"autoReview":true}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.28"}})";
+
+// agy 1.5.28: the session title right after the first prompt.
+const char *kSessionTitle = R"({"sessionUpdate":"session_info_update","title":"Run Shell Command Echo Probe"})";
+
+// agy 1.5.28's plan is its update_steps tool (it never sends `plan`).
+const char *kStepsStart = R"({"sessionUpdate":"tool_call","toolCallId":"call_steps","name":"update_steps","args":{"steps":[{"status":"in_progress","title":"Run echo in subagent"},{"status":"pending","title":"Fetch example.com headers"},{"status":"pending","title":"Send one-line summary"}]},"status":"in_progress","kind":"other","title":"Run update_steps","rawInput":{"steps":[{"status":"in_progress","title":"Run echo in subagent"},{"status":"pending","title":"Fetch example.com headers"},{"status":"pending","title":"Send one-line summary"}]}})";
+const char *kStepsDone = R"({"sessionUpdate":"tool_call_update","toolCallId":"call_steps","name":"update_steps","args":{"steps":[{"status":"in_progress","title":"Run echo in subagent"},{"status":"pending","title":"Fetch example.com headers"},{"status":"pending","title":"Send one-line summary"}]},"status":"completed","kind":"other","title":"Run update_steps","rawInput":{"steps":[{"status":"in_progress","title":"Run echo in subagent"},{"status":"pending","title":"Fetch example.com headers"},{"status":"pending","title":"Send one-line summary"}]}})";
+// A later step list (a new call), its first step done.
+const char *kStepsNext = R"({"sessionUpdate":"tool_call","toolCallId":"call_steps2","name":"update_steps","status":"in_progress","kind":"other","title":"Run update_steps","rawInput":{"steps":[{"status":"done","title":"Run echo in subagent"},{"status":"in_progress","title":"Fetch example.com headers"},{"status":"pending","title":"Send one-line summary"}]}})";
+
+// agy 1.5.28: invoke_subagent reports `completed` ~40 ms after it starts, with
+// no output; the subagent works on in the background and agy keeps the turn
+// open until it reports. None of its own calls are streamed.
+const char *kSubagentLaunched = R"({"sessionUpdate":"tool_call_update","toolCallId":"call_sub","name":"invoke_subagent","args":{"Prompt":"Count the lines in a.txt and report back.","Role":"Line Counter","TypeName":"research"},"status":"completed","kind":"other","title":"Run invoke_subagent","rawInput":{"Prompt":"Count the lines in a.txt and report back.","Role":"Line Counter","TypeName":"research"}})";
+
+// Auto review, shaped from agy 1.5.28's types (`autoReview` on a call's
+// `_meta.antigravity`; an escalated one on the permission request's `_meta`).
+const char *kEditAutoApproved = R"({"sessionUpdate":"tool_call_update","toolCallId":"call_edit","status":"completed","_meta":{"antigravity":{"autoReview":{"decision":"approved","mode":"accept-edits"}}}})";
+const char *kEscalatedPermission = R"({"jsonrpc":"2.0","id":41,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"call_rm","title":"rm -rf ../other","kind":"execute"},"options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},{"optionId":"reject_once","name":"Deny","kind":"reject_once"}],"_meta":{"antigravity":{"autoReview":{"decision":"escalated","mode":"auto","trigger":{"type":"cross_project_isolation","detail":"../other"}}}}}})";
 // An agent without agy's system-prompt addition.
 const char *kPlainInitialize = R"({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"list":{}}},"agentInfo":{"name":"other","version":"1"}})";
 
@@ -161,6 +197,8 @@ struct Session
         QObject::connect(&conn, &AcpConnection::toolCallUpdated, model.get(), &AcpSessionModel::onToolCallUpdated);
         QObject::connect(&conn, &AcpConnection::promptStarted, model.get(), &AcpSessionModel::onPromptStarted);
         QObject::connect(&conn, &AcpConnection::promptEnded, model.get(), &AcpSessionModel::onPromptEnded);
+        QObject::connect(&conn, &AcpConnection::sessionTitleChanged, model.get(),
+                         &AcpSessionModel::onSessionTitleChanged);
     }
 
     int prompt(const QString &text)
@@ -285,7 +323,321 @@ private slots:
     void catchUp_armedEarlier_neverLoadsWhileAQuestionAwaitsItsAnswer();
     void sessionNew_keepsAgyOffItsAskQuestionTool();
     void catchUpLoad_keepsAgyOffItsAskQuestionTool();
+    void sessionInfoUpdate_titlesTheSession();
+    void cleanSessionTitle_collapsesAndCaps();
+    void updateSteps_isThePlan_notACard();
+    void invokeSubagent_launchCompleted_runsUntilTheTurnEnds();
+    void steeredPrompt_endingEmpty_isNotAnError();
+    void cancel_answersPendingPermissionsAndClosesTheirPrompts();
+    void turnEnd_answersPendingPermissions();
+    void destructor_closesTheSessionThenShutsTheChannelDown();
+    void autoReview_onCallsAndPermissionRequests();
+    void autoReview_text();
 };
+
+void TestAcpAgyWire::sessionInfoUpdate_titlesTheSession()
+{
+    Session s;
+    QSignalSpy titled(&s.conn, &AcpConnection::sessionTitleChanged);
+    const int id = s.prompt(QStringLiteral("run echo"));
+    s.push(kSessionTitle);
+    QCOMPARE(titled.count(), 1);
+    QCOMPARE(titled.at(0).at(0).toString(), QStringLiteral("Run Shell Command Echo Probe"));
+    QCOMPARE(s.model->agentTitle(), QStringLiteral("Run Shell Command Echo Probe"));
+    s.endPrompt(id);
+
+    // A null title clears it (spec: `title` is `string | null`).
+    s.push(R"({"sessionUpdate":"session_info_update","title":null})");
+    QCOMPARE(titled.count(), 2);
+    QVERIFY(s.model->agentTitle().isEmpty());
+    // An update without `title` (only updatedAt / _meta) leaves it alone.
+    s.push(kSessionTitle);
+    s.push(R"({"sessionUpdate":"session_info_update","updatedAt":"2026-12-10T10:00:00Z"})");
+    QCOMPARE(titled.count(), 3);
+    QCOMPARE(s.model->agentTitle(), QStringLiteral("Run Shell Command Echo Probe"));
+}
+
+void TestAcpAgyWire::cleanSessionTitle_collapsesAndCaps()
+{
+    QCOMPARE(AcpProtocol::cleanSessionTitle(QStringLiteral("  Fix\n the\tbuild  ")), QStringLiteral("Fix the build"));
+    QVERIFY(AcpProtocol::cleanSessionTitle(QString()).isEmpty());
+    const QString capped = AcpProtocol::cleanSessionTitle(QString(500, QLatin1Char('x')));
+    QCOMPARE(capped.size(), 200);
+    QCOMPARE(capped.back(), QChar(0x2026));
+    // Never cut a surrogate pair in half.
+    QString emoji = QString(198, QLatin1Char('x')) + QString::fromUtf8("\xF0\x9F\x98\x80") + QStringLiteral("tail");
+    const QString cut = AcpProtocol::cleanSessionTitle(emoji);
+    QVERIFY(!cut.at(cut.size() - 2).isHighSurrogate());
+}
+
+void TestAcpAgyWire::updateSteps_isThePlan_notACard()
+{
+    Session s;
+    QList<QList<AcpProtocol::AcpPlanEntry>> plans;
+    QObject::connect(&s.conn, &AcpConnection::planReceived,
+                     [&plans](const QList<AcpProtocol::AcpPlanEntry> &p) { plans.append(p); });
+    QSignalSpy cards(&s.conn, &AcpConnection::toolCallReceived);
+    QSignalSpy cardUpdates(&s.conn, &AcpConnection::toolCallUpdated);
+
+    const int id = s.prompt(QStringLiteral("plan it"));
+    s.push(kStepsStart);
+    s.push(kStepsDone);
+    s.push(kStepsNext);
+    s.endPrompt(id);
+    QTRY_VERIFY(!s.model->isProcessing());
+
+    QCOMPARE(cards.count(), 0);
+    QCOMPARE(cardUpdates.count(), 0);
+    QVERIFY(s.model->toolCalls().isEmpty());
+    QCOMPARE(plans.size(), 3);
+    QCOMPARE(plans.first().size(), 3);
+    QCOMPARE(plans.first().at(0).text, QStringLiteral("Run echo in subagent"));
+    QCOMPARE(plans.first().at(0).status, QStringLiteral("in_progress"));
+    QCOMPARE(plans.first().at(1).status, QStringLiteral("pending"));
+    QCOMPARE(plans.last().at(0).status, QStringLiteral("completed")); // agy's "done"
+    QCOMPARE(plans.last().at(1).status, QStringLiteral("in_progress"));
+    // Not open work: the turn's end leaves nothing running.
+    QVERIFY(!s.conn.agentWorkPending());
+
+    // A subagent's update_steps is the subagent's, not the session plan.
+    s.prompt(QStringLiteral("again"));
+    s.push(R"({"sessionUpdate":"tool_call","toolCallId":"call_child_steps","name":"update_steps","status":"in_progress","rawInput":{"steps":[{"status":"pending","title":"x"}]},"_meta":{"parentToolCallId":"call_sub"}})");
+    QCOMPARE(plans.size(), 3);
+}
+
+void TestAcpAgyWire::invokeSubagent_launchCompleted_runsUntilTheTurnEnds()
+{
+    Session s;
+    const int id = s.prompt(QStringLiteral("delegate"));
+    s.push(kSubagent);
+    s.push(kSubagentLaunched);
+    auto tc = s.call("call_sub");
+    QCOMPARE(tc.status, QStringLiteral("completed"));
+    QVERIFY(tc.backgrounded);
+    QVERIFY2(tc.backgroundRunning, "agy's subagent works on after its launch call completes");
+
+    s.endPrompt(id); // agy holds the turn until its subagents report
+    QTRY_VERIFY(!s.model->isProcessing());
+    QVERIFY(!s.call("call_sub").backgroundRunning);
+
+    // A finished invoke_subagent with output is an ordinary completion.
+    QJsonObject done = obj(kSubagentLaunched);
+    done.insert(QStringLiteral("content"),
+                QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("content")},
+                                       {QStringLiteral("content"),
+                                        QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                                                    {QStringLiteral("text"), QStringLiteral("3 lines")}}}}});
+    QVERIFY(!AcpProtocol::toolCallUpdateIsAntigravitySubagentLaunch(done));
+    QVERIFY(AcpProtocol::toolCallUpdateIsAntigravitySubagentLaunch(obj(kSubagentLaunched)));
+}
+
+void TestAcpAgyWire::steeredPrompt_endingEmpty_isNotAnError()
+{
+    // agy 1.5.28: a second session/prompt mid-turn makes the first return
+    // end_turn at once, with no usage; the turn goes on under the second.
+    Session s;
+    QSignalSpy failed(&s.conn, &AcpConnection::requestFailed);
+    const int first = s.prompt(QStringLiteral("count to 100"));
+    s.conn.sendSidePrompt(QStringLiteral("actually stop at 10"));
+    const QList<QByteArray> lines = s.channel->written.split('\n');
+    int second = -1;
+    for (const QByteArray &line : lines) {
+        const QJsonObject o = QJsonDocument::fromJson(line).object();
+        if (o.value(QStringLiteral("method")).toString() == QLatin1String("session/prompt")
+            && o.value(QStringLiteral("id")).toInt() != first)
+            second = o.value(QStringLiteral("id")).toInt();
+    }
+    QVERIFY(second > 0);
+    s.channel->pushStdout(QStringLiteral(R"({"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":%1})")
+                              .arg(first).toUtf8() + '\n');
+    QCOMPARE(failed.count(), 0);
+    QVERIFY(s.model->isProcessing());
+    s.push(kBlueText);
+    s.endPrompt(second);
+    QTRY_VERIFY(!s.model->isProcessing());
+    QCOMPARE(failed.count(), 0);
+
+    // A lone prompt that ends with nothing at all still says so.
+    const int lone = s.prompt(QStringLiteral("hello?"));
+    s.channel->pushStdout(QStringLiteral(R"({"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":%1})")
+                              .arg(lone).toUtf8() + '\n');
+    QCOMPARE(failed.count(), 1);
+}
+
+namespace {
+
+// The JSON-RPC response the connection wrote for request `id`, if any.
+QJsonObject responseTo(const QByteArray &written, int id)
+{
+    for (const QByteArray &line : written.split('\n')) {
+        const QJsonObject o = QJsonDocument::fromJson(line).object();
+        if (!o.contains(QStringLiteral("method")) && o.value(QStringLiteral("id")).toInt(-1) == id)
+            return o;
+    }
+    return {};
+}
+
+QString permissionOutcome(const QJsonObject &response)
+{
+    return response.value(QStringLiteral("result")).toObject().value(QStringLiteral("outcome")).toObject()
+        .value(QStringLiteral("outcome")).toString();
+}
+
+} // namespace
+
+void TestAcpAgyWire::cancel_answersPendingPermissionsAndClosesTheirPrompts()
+{
+    Session s;
+    QSignalSpy closed(&s.conn, &AcpConnection::permissionRequestClosed);
+    QString asked;
+    QObject::connect(&s.conn, &AcpConnection::permissionRequested,
+                     [&asked](const AcpProtocol::AcpPermissionRequest &r) { asked = r.requestId; });
+    s.prompt(QStringLiteral("clean up"));
+    s.channel->pushStdout(QByteArray(kEscalatedPermission) + '\n');
+    QVERIFY(!asked.isEmpty());
+    QVERIFY(responseTo(s.channel->written, 41).isEmpty());
+
+    // Spec: on session/cancel the client MUST answer every pending request
+    // `cancelled`. The prompt goes away with it.
+    s.conn.cancelPrompt();
+    QCOMPARE(permissionOutcome(responseTo(s.channel->written, 41)), QStringLiteral("cancelled"));
+    QCOMPARE(closed.count(), 1);
+    QCOMPARE(closed.at(0).at(0).toString(), asked);
+    // Answering it again later is a no-op (nothing is pending any more).
+    const qsizetype before = s.channel->written.size();
+    s.conn.respondToPermission(asked, QStringLiteral("selected"), QStringLiteral("allow_once"));
+    QCOMPARE(s.channel->written.size(), before);
+}
+
+void TestAcpAgyWire::turnEnd_answersPendingPermissions()
+{
+    Session s;
+    QSignalSpy closed(&s.conn, &AcpConnection::permissionRequestClosed);
+    const int id = s.prompt(QStringLiteral("clean up"));
+    s.channel->pushStdout(QByteArray(kEscalatedPermission) + '\n');
+    s.endPrompt(id);
+    QCOMPARE(permissionOutcome(responseTo(s.channel->written, 41)), QStringLiteral("cancelled"));
+    QCOMPARE(closed.count(), 1);
+}
+
+void TestAcpAgyWire::destructor_closesTheSessionThenShutsTheChannelDown()
+{
+    QVERIFY(AcpProtocol::parseAgentCapabilities(obj(kAgyInitialize)).sessionClose);
+    QVERIFY(!AcpProtocol::parseAgentCapabilities(obj(kPlainInitialize)).sessionClose);
+
+    QByteArray written;
+    bool shutDown = false;
+    {
+        AcpConnection conn;
+        auto *channel = new RecordingChannel(&conn);
+        channel->sink = &written;
+        channel->shutDown = &shutDown;
+        conn.attachChannelForTest(channel);
+        channel->start();
+        conn.setSessionIdForTest(QStringLiteral("s1"));
+        conn.setCapabilitiesForTest(AcpProtocol::parseAgentCapabilities(obj(kAgyInitialize)));
+    }
+    QVERIFY(shutDown);
+    const QJsonObject close = QJsonDocument::fromJson(written.trimmed().split('\n').last()).object();
+    QCOMPARE(close.value(QStringLiteral("method")).toString(), QStringLiteral("session/close"));
+    QCOMPARE(close.value(QStringLiteral("params")).toObject().value(QStringLiteral("sessionId")).toString(),
+             QStringLiteral("s1"));
+
+    // An agent without session/close only gets the EOF.
+    written.clear();
+    shutDown = false;
+    {
+        AcpConnection conn;
+        auto *channel = new RecordingChannel(&conn);
+        channel->sink = &written;
+        channel->shutDown = &shutDown;
+        conn.attachChannelForTest(channel);
+        channel->start();
+        conn.setSessionIdForTest(QStringLiteral("s1"));
+        conn.setCapabilitiesForTest(AcpProtocol::parseAgentCapabilities(obj(kPlainInitialize)));
+    }
+    QVERIFY(shutDown);
+    QVERIFY(!written.contains("session/close"));
+}
+
+void TestAcpAgyWire::autoReview_onCallsAndPermissionRequests()
+{
+    Session s;
+    std::optional<AcpProtocol::AcpPermissionRequest> asked;
+    QObject::connect(&s.conn, &AcpConnection::permissionRequested,
+                     [&asked](const AcpProtocol::AcpPermissionRequest &r) { asked = r; });
+    const int id = s.prompt(QStringLiteral("go"));
+    s.push(kEditStart);
+    s.push(kEditAutoApproved);
+    s.channel->pushStdout(QByteArray(kEscalatedPermission) + '\n');
+
+    const auto tc = s.call("call_edit");
+    QVERIFY(tc.autoReview.has_value());
+    QVERIFY(tc.autoReview->approved());
+    QCOMPARE(tc.autoReview->mode, QStringLiteral("accept-edits"));
+
+    QVERIFY(asked.has_value());
+    QVERIFY(asked->autoReview.has_value());
+    QVERIFY(!asked->autoReview->approved());
+    QCOMPARE(asked->autoReview->mode, QStringLiteral("auto"));
+    QCOMPARE(asked->autoReview->triggerType, QStringLiteral("cross_project_isolation"));
+    QCOMPARE(asked->autoReview->triggerDetail, QStringLiteral("../other"));
+    {
+        // The prompt says why it asks; the card says agy ran the edit unasked.
+        AcpPermissionPrompt prompt(*asked);
+        const auto *why = prompt.findChild<QLabel *>(QStringLiteral("autoReviewReason"));
+        QVERIFY(why);
+        QCOMPARE(why->text(),
+                 QStringLiteral("Auto mode asks you because it reaches into another project (../other)."));
+        AcpToolCallCard card(tc);
+        bool marked = false;
+        for (const QLabel *label : card.findChildren<QLabel *>())
+            marked = marked || label->text().startsWith(QStringLiteral("Auto-approved"));
+        QVERIFY(marked);
+    }
+    s.conn.respondToPermission(asked->requestId, QStringLiteral("selected"), QStringLiteral("reject_once"));
+    s.endPrompt(id);
+    QTRY_VERIFY(!s.model->isProcessing());
+
+    // A later update without the meta keeps it; history keeps it.
+    s.prompt(QStringLiteral("next"));
+    s.push(R"({"sessionUpdate":"tool_call_update","toolCallId":"call_edit","status":"completed"})");
+    QVERIFY(s.call("call_edit").autoReview.has_value());
+    const AcpProtocol::AcpAutoReview review = *s.call("call_edit").autoReview;
+    QVERIFY(AcpProtocol::autoReviewFromJson(AcpProtocol::autoReviewToJson(review)) == review);
+    const AcpProtocol::AcpAutoReview escalated = *asked->autoReview;
+    QVERIFY(AcpProtocol::autoReviewFromJson(AcpProtocol::autoReviewToJson(escalated)) == escalated);
+
+    // Other agents: no autoReview.
+    QVERIFY(!AcpProtocol::antigravityAutoReview(QJsonObject{}).has_value());
+    QVERIFY(!AcpProtocol::antigravityAutoReview(
+                 obj(R"({"antigravity":{"autoReview":{"mode":"auto"}}})")).has_value()); // no decision
+}
+
+void TestAcpAgyWire::autoReview_text()
+{
+    AcpProtocol::AcpAutoReview r;
+    r.decision = QStringLiteral("escalated");
+    r.mode = QStringLiteral("auto");
+    r.triggerType = QStringLiteral("cross_project_isolation");
+    QCOMPARE(AcpProtocol::autoReviewEscalationText(r),
+             QStringLiteral("Auto mode asks you because it reaches into another project."));
+    r.triggerDetail = QStringLiteral("  ../other\n");
+    QCOMPARE(AcpProtocol::autoReviewEscalationText(r),
+             QStringLiteral("Auto mode asks you because it reaches into another project (../other)."));
+    r.mode = QStringLiteral("accept-edits");
+    r.triggerType = QStringLiteral("force_ask_hook");
+    r.triggerDetail.clear();
+    QCOMPARE(AcpProtocol::autoReviewEscalationText(r),
+             QStringLiteral("Accept edits mode asks you because a hook requires it."));
+    r.triggerType = QStringLiteral("some_new_reason");
+    QCOMPARE(AcpProtocol::autoReviewEscalationText(r),
+             QStringLiteral("Accept edits mode asks you because some new reason."));
+    r.triggerType.clear();
+    QCOMPARE(AcpProtocol::autoReviewEscalationText(r), QStringLiteral("Accept edits mode asks you to confirm this."));
+    r.mode = QStringLiteral("plan-only");
+    QCOMPARE(AcpProtocol::autoReviewModeLabel(r), QStringLiteral("Plan only mode"));
+}
 
 void TestAcpAgyWire::sessionNew_keepsAgyOffItsAskQuestionTool()
 {

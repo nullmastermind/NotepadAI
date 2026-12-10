@@ -18,13 +18,57 @@
 
 #include "LocalAcpProcessChannel.h"
 
+#include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QProcess>
+#include <QTimer>
 
 #include <utility>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
+
+namespace {
+
+// Owns an agent process whose stdin was closed until it exits, killing it past
+// the grace. A child of the application: one still running at exit waits for
+// what is left of the exit budget all reapers share, then is killed.
+class AgentProcessReaper : public QObject
+{
+public:
+    AgentProcessReaper(QProcess *process, int graceMs)
+        : QObject(QCoreApplication::instance())
+        , m_process(process)
+    {
+        process->setParent(this);
+        connect(process, &QProcess::finished, this, &QObject::deleteLater);
+        QTimer::singleShot(graceMs, this, [this]() {
+            if (m_process->state() != QProcess::NotRunning)
+                m_process->kill(); // finished() then deletes the reaper
+        });
+    }
+
+    ~AgentProcessReaper() override
+    {
+        if (m_process->state() == QProcess::NotRunning)
+            return;
+        m_process->disconnect(this); // no deleteLater() on a reaper being destroyed
+        // Only reached at application exit: the first reaper destroyed starts
+        // the shared budget.
+        static const QDeadlineTimer budget(LocalAcpProcessChannel::kExitWaitMs);
+        m_process->waitForFinished(int(qMax<qint64>(0, budget.remainingTime())));
+        if (m_process->state() != QProcess::NotRunning) {
+            m_process->kill();
+            m_process->waitForFinished(1000);
+        }
+    }
+
+private:
+    QProcess *m_process;
+};
+
+} // namespace
 
 LocalAcpProcessChannel::LocalAcpProcessChannel(AcpProtocol::SpawnArgv argv,
                                                const QProcessEnvironment &env,
@@ -105,6 +149,22 @@ void LocalAcpProcessChannel::kill()
     if (m_process && m_process->state() != QProcess::NotRunning) {
         m_process->kill();
     }
+}
+
+void LocalAcpProcessChannel::shutdown()
+{
+    if (!m_process || m_process->state() != QProcess::Running || !QCoreApplication::instance()) {
+        kill();
+        return;
+    }
+    QProcess *process = std::exchange(m_process, nullptr);
+    process->disconnect(this);
+    // The last frames (session/cancel, session/close) go out before EOF. Small
+    // writes to a pipe the agent reads complete at once; the wait is a bound.
+    if (process->bytesToWrite() > 0)
+        process->waitForBytesWritten(100);
+    process->closeWriteChannel();
+    new AgentProcessReaper(process, kShutdownGraceMs);
 }
 
 bool LocalAcpProcessChannel::isRunning() const

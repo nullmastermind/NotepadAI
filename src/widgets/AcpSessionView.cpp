@@ -140,6 +140,7 @@ AcpProtocol::AcpToolCallUpdate cardUpdateFrom(const AcpProtocol::AcpToolCall &tc
     if (!tc.rawOutput.isEmpty()) {
         upd.rawOutput = tc.rawOutput;
     }
+    upd.autoReview = tc.autoReview;
     return upd;
 }
 
@@ -965,6 +966,8 @@ void AcpSessionView::wireSignals()
     if (m_connection) {
         connect(m_connection, &AcpConnection::permissionRequested,
                 this, &AcpSessionView::onPermissionRequested);
+        connect(m_connection, &AcpConnection::permissionRequestClosed,
+                this, &AcpSessionView::onPermissionRequestClosed);
         connect(m_connection, &AcpConnection::pendingPermissionsChanged,
                 this, &AcpSessionView::refreshWaiting);
         connect(m_connection, &AcpConnection::requestFailed,
@@ -1202,6 +1205,7 @@ void AcpSessionView::rebind(AcpSessionModel *model, AcpConnection *connection)
         m_activePermissionPrompt->deleteLater();
         m_activePermissionPrompt.clear();
     }
+    m_permissionPrompts.clear();
     // Form widgets went with the layout; the old connection answers nothing.
     m_pendingForm.clear();
     refreshWaiting();
@@ -2864,17 +2868,32 @@ void AcpSessionView::onPermissionRequested(const AcpProtocol::AcpPermissionReque
     settleActiveThought(prompt);
     insertTimelineWidget(prompt);
     m_activePermissionPrompt = prompt;
+    m_permissionPrompts.insert(req.requestId, prompt);
     connect(prompt, &AcpPermissionPrompt::choiceMade,
             this, [this, prompt](const QString &reqId, const QString &outcome, const QString &optionId) {
         if (m_connection) {
             m_connection->respondToPermission(reqId, outcome, optionId);
         }
-        prompt->deleteLater();
-        if (m_activePermissionPrompt == prompt) {
-            m_activePermissionPrompt.clear();
-        }
+        dropPermissionPrompt(reqId, prompt);
     });
     scrollToBottomDeferred();
+}
+
+void AcpSessionView::onPermissionRequestClosed(const QString &requestId)
+{
+    // The connection answered it `cancelled` (turn cancelled or over, agent
+    // gone): a choice made now would reach nobody.
+    if (AcpPermissionPrompt *prompt = m_permissionPrompts.value(requestId))
+        dropPermissionPrompt(requestId, prompt);
+}
+
+void AcpSessionView::dropPermissionPrompt(const QString &requestId, AcpPermissionPrompt *prompt)
+{
+    if (m_permissionPrompts.value(requestId) == prompt)
+        m_permissionPrompts.remove(requestId);
+    prompt->deleteLater();
+    if (m_activePermissionPrompt == prompt)
+        m_activePermissionPrompt.clear();
 }
 
 // ---------- Interactive question forms -------------------------------

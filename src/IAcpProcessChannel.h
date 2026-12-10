@@ -62,6 +62,12 @@ public:
     // Terminate the process / tear down the exec channel.
     virtual void kill() = 0;
 
+    // End the process gently: close its stdin and let it exit on its own
+    // (agy acp saves the conversation and stops the session's work first),
+    // killing it only past a grace period. Returns at once; the channel reports
+    // nothing more for that process. Default: kill().
+    virtual void shutdown() { kill(); }
+
     // True between a successful start and finished()/kill(). Mirrors
     // (QProcess::state() != QProcess::NotRunning) for the local adapter.
     virtual bool isRunning() const = 0;

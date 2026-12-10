@@ -227,6 +227,9 @@ signals:
     void toolCallReceived(const AcpProtocol::AcpToolCall &call);
     void toolCallUpdated(const AcpProtocol::AcpToolCallUpdate &update);
     void planReceived(const QList<AcpProtocol::AcpPlanEntry> &plan);
+    // The agent's own title for the session (`session_info_update`); empty when
+    // the agent cleared it.
+    void sessionTitleChanged(const QString &title);
     void availableCommandsUpdated(const QList<AcpProtocol::AcpCommandInfo> &commands);
     void currentModeChanged(const QString &id);
     void configOptionsUpdated(const QList<AcpProtocol::AcpConfigOption> &options);
@@ -254,6 +257,9 @@ signals:
     void pendingPermissionsChanged();
 
     void permissionRequested(const AcpProtocol::AcpPermissionRequest &req);
+    // A pending permission request was answered `cancelled` by the client, not
+    // the user (turn cancelled or ended, agent exited): its prompt goes away.
+    void permissionRequestClosed(const QString &requestId);
 
     void requestFailed(const QString &message);
     void errorOccurred(AcpErrorClassifier::AcpErrorKind kind, const QString &friendly);
@@ -431,6 +437,8 @@ private:
     // Advisor is a server tool whose result the adapter drops; its trailing
     // "failed" update is normalized to completed (see tool_call_update).
     QSet<QString> m_advisorToolCallIds;
+    // agy update_steps calls still open: shown as the plan, never as cards.
+    QSet<QString> m_planToolCallIds;
     // Catch-up state (see armCatchUp).
     struct CatchUp
     {

@@ -199,6 +199,9 @@ void AiAgentDock::wireSlotSignals(Slot &slot)
                 this, &AiAgentDock::onMetadataChanged);
         connect(slot.model, &AcpSessionModel::isProcessingChanged,
                 this, &AiAgentDock::onProcessingChanged);
+        // The strip shows the agent's title where the user gave no name.
+        connect(slot.model, &AcpSessionModel::agentTitleChanged,
+                this, &AiAgentDock::onMetadataChanged);
         // User prompts only — assistant messageAppended is the first chunk of
         // a turn, not a last-user change. Never connect messageChunkAppended.
         connect(slot.model, &AcpSessionModel::messageAppended,
@@ -1392,7 +1395,7 @@ void AiAgentDock::pushStripSnapshots()
         snap.busySinceMs = slot.busySinceMs;
         snap.activity = slot.hasActivity;
         snap.lastUserPreview = lastUserPreviewFor(slot.model);
-        snap.name = slot.model ? slot.model->sessionName() : QString();
+        snap.name = slot.model ? slot.model->displayName() : QString();
         snaps.append(std::move(snap));
     }
     m_strip->setSlots(m_slots.size(), m_current, snaps);

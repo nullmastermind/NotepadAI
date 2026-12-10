@@ -35,7 +35,8 @@ class QProcess;
 // Windows), same CREATE_NEW_PROCESS_GROUP modifier, same kill-on-destroy. The
 // only change is that AcpConnection now reaches the process through this object
 // instead of owning the QProcess directly — so a local agent session is
-// byte-for-byte unchanged.
+// byte-for-byte unchanged. shutdown() hands the process to a reaper owned by
+// the application, which outlives the channel until the process exits.
 class LocalAcpProcessChannel : public IAcpProcessChannel
 {
     Q_OBJECT
@@ -54,7 +55,15 @@ public:
     void start() override;
     void write(const QByteArray &bytes) override;
     void kill() override;
+    void shutdown() override;
     bool isRunning() const override;
+
+    // How long a process whose stdin closed may take to exit before it is
+    // killed (agy acp 1.5.28 exits ~1.1 s after EOF).
+    static constexpr int kShutdownGraceMs = 3000;
+    // At application exit the agents still exiting share this much waiting,
+    // then are killed.
+    static constexpr int kExitWaitMs = 1500;
 
 private:
     QProcess *m_process = nullptr;

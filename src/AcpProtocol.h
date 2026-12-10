@@ -49,6 +49,7 @@ constexpr const char *kMethodSessionLoad         = "session/load";
 constexpr const char *kMethodSessionList         = "session/list";
 constexpr const char *kMethodSessionPrompt       = "session/prompt";
 constexpr const char *kMethodSessionCancel       = "session/cancel";
+constexpr const char *kMethodSessionClose        = "session/close";
 constexpr const char *kMethodSessionSetMode      = "session/set_mode";
 constexpr const char *kMethodSessionSetModel     = "session/set_model";
 constexpr const char *kMethodSessionSetConfig    = "session/set_config_option";
@@ -92,6 +93,22 @@ struct AcpUsage
     std::optional<QString> costCurrency;
 };
 
+// agy acp's Auto review of a call that needed permission, in `auto` and
+// `accept-edits` modes (`_meta.antigravity.autoReview`, recovered from agy
+// 1.5.28's type metadata): `decision` approved (agy then runs the call without
+// asking) or escalated (it asks; `trigger` says why).
+struct AcpAutoReview
+{
+    QString decision;      // "approved" | "escalated"
+    QString mode;          // "auto" | "accept-edits"
+    QString triggerType;   // effective_grant | default_grant | cross_project_isolation |
+                           // secure_mode | default_fallback | force_ask_hook; empty = none
+    QString triggerDetail; // free text, may be empty
+
+    bool approved() const { return decision == QLatin1String("approved"); }
+    bool operator==(const AcpAutoReview &) const = default;
+};
+
 struct AcpToolCall
 {
     QString id;
@@ -116,6 +133,8 @@ struct AcpToolCall
     // Made by a subagent: the Agent/Task tool call that spawned it. Such calls
     // render nested under that card, never as transcript peers. Persisted.
     QString parentToolCallId;
+    // agy's Auto review of this call, when it ran (see AcpAutoReview). Persisted.
+    std::optional<AcpAutoReview> autoReview;
 };
 
 // Needle match for ACP tool name or title. Prefer extra over dropping a write.
@@ -165,6 +184,7 @@ struct AcpToolCallUpdate
     // Late subagent attribution (subagentParentToolCallId of the update): an
     // eager tool_call can miss it, the refining update carries it.
     std::optional<QString> parentToolCallId;
+    std::optional<AcpAutoReview> autoReview;
 };
 
 struct AcpPlanEntry
@@ -186,6 +206,8 @@ struct AcpPermissionRequest
     QString title;
     QString description;
     QList<AcpPermissionOption> options;
+    // agy: why its Auto review asks the user (always an escalated decision).
+    std::optional<AcpAutoReview> autoReview;
 };
 
 struct AcpModeInfo
@@ -244,6 +266,9 @@ struct AcpCapabilities
     // `agentCapabilities.sessionCapabilities.list`: session/list answers with
     // each session's `updatedAt` (the catch-up poll, see AcpCatchUp).
     bool sessionList{false};
+    // `agentCapabilities.sessionCapabilities.close`: session/close ends the
+    // session and the work it started (agy: subagents, background commands).
+    bool sessionClose{false};
     // `agentCapabilities._meta.antigravity.systemPrompt.append` (agy acp):
     // session/new, /resume and /load take `_meta.antigravity.systemPrompt.append`.
     bool antigravitySystemPromptAppend{false};
@@ -433,6 +458,31 @@ void normalizeAntigravityToolInput(QJsonObject &rawInput);
 // run_command's bare command line): the card names such a call by what it did
 // (Read: / Edit: / Command: / Agent ...) instead of "<name>: <title>".
 bool isAntigravityPlaceholderTitle(const QString &name, const QString &title, const QString &kind);
+// agy has no `plan` update: its plan is the `update_steps` tool, whose input is
+// `steps: [{title, status: pending|in_progress|done}]` (the whole list each
+// call). Plan entries in the spec's statuses (done -> completed); nullopt for
+// any other call.
+std::optional<QList<AcpPlanEntry>> antigravityPlanFromToolCall(const QString &name,
+                                                               const QJsonObject &rawInput);
+// agy's invoke_subagent answered `completed` with no output: the subagent was
+// started and runs on in the background (agy keeps the turn open until it
+// ends, then the model reads its result; none of its calls are streamed).
+bool toolCallUpdateIsAntigravitySubagentLaunch(const QJsonObject &update);
+
+// `session_info_update` title as shown: whitespace collapsed, at most 200 chars.
+QString cleanSessionTitle(const QString &title);
+
+// `_meta.antigravity.autoReview` of a tool call update (its `_meta`) or of a
+// session/request_permission (its params' `_meta`). nullopt when absent or
+// without a decision.
+std::optional<AcpAutoReview> antigravityAutoReview(const QJsonObject &meta);
+std::optional<AcpAutoReview> autoReviewFromJson(const QJsonObject &obj);
+QJsonObject autoReviewToJson(const AcpAutoReview &review);
+// "Auto mode" / "Accept edits mode" (the mode the review ran in).
+QString autoReviewModeLabel(const AcpAutoReview &review);
+// Why an escalated review asks the user, as one sentence: "Auto mode asks you
+// because it reaches into another project." (+ the trigger's detail).
+QString autoReviewEscalationText(const AcpAutoReview &review);
 
 // Normalize tool-call content to the Claude/Codex edit card: `type:diff`
 // with oldText/newText, plus omp's compact numbered `diff` hunk when present.

@@ -57,6 +57,15 @@ AcpPermissionPrompt::AcpPermissionPrompt(const AcpProtocol::AcpPermissionRequest
         outer->addWidget(desc);
     }
 
+    // agy's Auto review handed this call to the user: say why.
+    if (request.autoReview && !request.autoReview->approved()) {
+        auto *why = new QLabel(AcpProtocol::autoReviewEscalationText(*request.autoReview), this);
+        why->setObjectName(QStringLiteral("autoReviewReason"));
+        why->setWordWrap(true);
+        why->setStyleSheet(QStringLiteral("color: palette(placeholder-text);"));
+        outer->addWidget(why);
+    }
+
     auto *btnRow = new QHBoxLayout();
     btnRow->setContentsMargins(0, 0, 0, 0);
     btnRow->setSpacing(6);

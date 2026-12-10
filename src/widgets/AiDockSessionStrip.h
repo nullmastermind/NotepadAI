@@ -49,7 +49,7 @@ public:
         // request): the number wears a red dot until it is answered.
         bool waiting = false;
         QString lastUserPreview; // truncated last human prompt; empty = no tooltip
-        QString name;            // the session's name (Rename…); empty = none
+        QString name;            // the session's name (Rename…), else the agent's title; empty = none
 
         bool operator==(const SlotSnapshot &) const = default;
     };

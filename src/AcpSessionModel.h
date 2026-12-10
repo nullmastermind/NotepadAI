@@ -123,6 +123,11 @@ public:
     // Claude Code sessions see in ListAgents. Persisted.
     QString sessionName() const { return m_sessionName; }
     void setSessionName(const QString &name);
+    // The agent's own title for the session (`session_info_update`; agy sets
+    // one after the first prompt). Persisted. Shown where the user gave no name.
+    QString agentTitle() const { return m_agentTitle; }
+    // The user's name for the session, else the agent's title.
+    QString displayName() const { return m_sessionName.isEmpty() ? m_agentTitle : m_sessionName; }
     // Prewalk model of this session (GLOSSARY): empty = Off, nullopt = never
     // chosen (a new session takes the agent default). Persisted.
     const std::optional<QString> &prewalkModel() const { return m_prewalkModel; }
@@ -196,6 +201,7 @@ public slots:
     void onToolCallReceived(const AcpProtocol::AcpToolCall &tc);
     void onToolCallUpdated(const AcpProtocol::AcpToolCallUpdate &update);
     void onPlanReceived(const QList<AcpProtocol::AcpPlanEntry> &plan);
+    void onSessionTitleChanged(const QString &title);
     void onAvailableCommandsUpdated(const QList<AcpProtocol::AcpCommandInfo> &commands);
     void onCurrentModeChanged(const QString &modeId);
     void onConfigOptionsUpdated(const QList<AcpProtocol::AcpConfigOption> &options);
@@ -249,6 +255,7 @@ signals:
     void isProcessingChanged(bool processing);
     void backgroundTaskCountChanged(int count);
     void sessionNameChanged(const QString &name);
+    void agentTitleChanged(const QString &title);
     void turnEnded(int groupId);
     void goalJudgeTurnRemoved(const QVector<int> &messageIndices,
                               const QStringList &toolCallIds);
@@ -269,6 +276,7 @@ private:
     QString m_acpSessionId;
     bool m_userSent = false;
     QString m_sessionName;
+    QString m_agentTitle;
     std::optional<QString> m_prewalkModel;
     std::optional<SelectionOverride> m_selectionOverride;
     QString m_historyDirOverride; // empty = use default AppDataLocation

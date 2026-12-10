@@ -131,6 +131,8 @@ private:
     QJsonArray m_content;
     QJsonObject m_rawInput;
     QJsonObject m_rawOutput;
+    // agy's Auto review: an approved call says so beside the duration.
+    std::optional<AcpProtocol::AcpAutoReview> m_autoReview;
 
     // Chat (Default Font) typeface pushed in via setChatFont(). Body HTML is
     // re-rendered with this font's family/size; default-constructed (and unused

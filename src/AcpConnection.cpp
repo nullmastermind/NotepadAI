@@ -241,13 +241,22 @@ AcpConnection::~AcpConnection()
     }
     m_terminals.clear();
 
-    // Kill the agent transport while this object is still whole, so a final
+    // End the agent transport while this object is still whole, so a final
     // finished()/error chunk can't fire into a half-destroyed connection. The
-    // channel is a child QObject and is deleted with us; the local adapter's
-    // own destructor still does the kill+brief-join (behavior unchanged).
+    // channel is a child QObject and is deleted with us.
     if (m_channel) {
         m_channel->disconnect(this);
-        m_channel->kill();
+        // Let the agent end the session itself: session/close (agy stops the
+        // session's subagents and background commands), then EOF, so it saves
+        // its conversation before exiting. Written raw: nothing reads a reply,
+        // and nothing may be logged or emitted from a dying connection.
+        if (m_capabilities.sessionClose && !m_sessionId.isEmpty() && m_channel->isRunning()) {
+            const QJsonObject close = makeRpcEnvelope(
+                QJsonValue(m_nextRequestId++), QString::fromLatin1(AcpProtocol::kMethodSessionClose),
+                QJsonObject{{QStringLiteral("sessionId"), m_sessionId}});
+            m_channel->write(QJsonDocument(close).toJson(QJsonDocument::Compact) + '\n');
+        }
+        m_channel->shutdown();
     }
 }
 
@@ -870,7 +879,10 @@ void AcpConnection::dispatchSessionPrompt(const QString &text,
                         const bool hasUsage = usage.inputTokens.value_or(0) > 0
                             || usage.outputTokens.value_or(0) > 0
                             || usage.totalTokens.value_or(0) > 0;
-                        if (!m_promptProducedOutput && !hasUsage) {
+                        // A prompt answered while another is still out was
+                        // steered: agy ends it at once (end_turn, no usage) and
+                        // the turn goes on under the newer prompt.
+                        if (!m_promptProducedOutput && !hasUsage && m_openPrompts <= 1) {
                             emit requestFailed(QStringLiteral("The agent ended the turn without a response. Open Debug for details."));
                         }
                         // The turn's own end while a call it started is still
@@ -891,6 +903,11 @@ void AcpConnection::dispatchSessionPrompt(const QString &text,
                     } else {
                         stopSessionBusyRetry();
                     }
+                    // The turn's permission requests end with it: nothing reads
+                    // their answer now (agy drops them itself). Requests of a
+                    // later wake-up turn arrive after this reply.
+                    if (m_openPrompts <= 1)
+                        cancelAllPendingPermissions();
                     // session/prompt response is one request finishing. The turn
                     // stays open while other prompts (native /goal) are still out.
                     notePromptClosed();
@@ -944,6 +961,9 @@ void AcpConnection::cancelPrompt()
     QJsonObject params;
     params.insert(QStringLiteral("sessionId"), m_sessionId);
     sendNotification(AcpProtocol::kMethodSessionCancel, params);
+    // Spec: a client that cancels a turn answers its pending permission
+    // requests `cancelled`.
+    cancelAllPendingPermissions();
     if (hadBusyRetry)
         notePromptClosed();
     else
@@ -1159,7 +1179,19 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
         tc.rawOutput = AcpProtocol::rawOutputToObject(update.value(QStringLiteral("rawOutput")));
         tc.groupId = update.value(QStringLiteral("groupId")).toInt(0);
         tc.parentToolCallId = AcpProtocol::subagentParentToolCallId(update);
+        tc.autoReview = AcpProtocol::antigravityAutoReview(update.value(QStringLiteral("_meta")).toObject());
         noteWakeReplyArrived(update);
+        if (tc.parentToolCallId.isEmpty()) {
+            if (auto plan = AcpProtocol::antigravityPlanFromToolCall(tc.name, tc.rawInput)) {
+                // agy's plan comes as its update_steps tool: the plan panel
+                // shows it, no card. Recorded as done so it is neither open
+                // work nor news to a catch-up.
+                m_planToolCallIds.insert(tc.id);
+                trackToolCallStatus(tc.id, QStringLiteral("completed"));
+                emit planReceived(*plan);
+                return;
+            }
+        }
         if (AcpProtocol::isAdvisorToolName(tc.name)) {
             m_advisorToolCallIds.insert(tc.id);
         }
@@ -1173,6 +1205,20 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
         noteStreamingActivity();
         AcpProtocol::AcpToolCallUpdate u;
         u.id = update.value(QStringLiteral("toolCallId")).toString();
+        if (m_planToolCallIds.contains(u.id)
+            || (update.value(QStringLiteral("name")).toString() == QLatin1String("update_steps")
+                && AcpProtocol::subagentParentToolCallId(update).isEmpty())) {
+            // agy's plan tool (see tool_call): a newer step list replaces the plan.
+            const QJsonObject input = update.value(QStringLiteral("rawInput")).toObject();
+            if (auto plan = AcpProtocol::antigravityPlanFromToolCall(QStringLiteral("update_steps"), input))
+                emit planReceived(*plan);
+            if (AcpProtocol::toolCallStatusIsTerminal(update.value(QStringLiteral("status")).toString()))
+                m_planToolCallIds.remove(u.id);
+            else
+                m_planToolCallIds.insert(u.id);
+            trackToolCallStatus(u.id, QStringLiteral("completed"));
+            return;
+        }
         const QJsonValue title = update.value(QStringLiteral("title"));
         if (title.isString()) {
             u.title = title.toString();
@@ -1198,12 +1244,14 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
             trackToolCallStatus(u.id, *u.status);
         }
         if (AcpProtocol::toolCallUpdateIsBackgrounded(update)
-            || AcpProtocol::toolCallUpdateIsAsyncSubagentLaunch(update)) {
+            || AcpProtocol::toolCallUpdateIsAsyncSubagentLaunch(update)
+            || AcpProtocol::toolCallUpdateIsAntigravitySubagentLaunch(update)) {
             u.backgrounded = true;
         }
         if (QString parent = AcpProtocol::subagentParentToolCallId(update); !parent.isEmpty()) {
             u.parentToolCallId = std::move(parent);
         }
+        u.autoReview = AcpProtocol::antigravityAutoReview(update.value(QStringLiteral("_meta")).toObject());
         noteScheduledJobUpdate(update);
         const QJsonValue c = update.value(QStringLiteral("content"));
         if (advisorFailed) {
@@ -1289,21 +1337,12 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
         m_configOptions = parseConfigOptions(update.value(QStringLiteral("configOptions")).toArray());
         emit configOptionsUpdated(m_configOptions);
     } else if (kind == QLatin1String("session_info_update")) {
-        // const QJsonObject usageObj = update.value(QStringLiteral("usage")).toObject();
-        // AcpProtocol::AcpUsage usage;
-        // if (usageObj.contains(QStringLiteral("inputTokens"))) {
-        //     usage.inputTokens = usageObj.value(QStringLiteral("inputTokens")).toInt();
-        // }
-        // if (usageObj.contains(QStringLiteral("outputTokens"))) {
-        //     usage.outputTokens = usageObj.value(QStringLiteral("outputTokens")).toInt();
-        // }
-        // if (usageObj.contains(QStringLiteral("totalTokens"))) {
-        //     usage.totalTokens = usageObj.value(QStringLiteral("totalTokens")).toInt();
-        // }
-        // if (usageObj.contains(QStringLiteral("maxTokens"))) {
-        //     usage.maxTokens = usageObj.value(QStringLiteral("maxTokens")).toInt();
-        // }
-        // emit usageUpdated(usage);
+        // Spec: `title` (a string, or null to clear it) and `updatedAt`. A key
+        // the update leaves out keeps its value. agy titles the session after
+        // its first prompt.
+        const QJsonValue title = update.value(QStringLiteral("title"));
+        if (title.isString() || title.isNull())
+            emit sessionTitleChanged(AcpProtocol::cleanSessionTitle(title.toString()));
     } else if (kind == QLatin1String("usage_update")) {
         // Flat shape: { sessionUpdate: "usage_update", used: N, size: N, cost: {...} }
         // The agent treats this as the authoritative running total, so it
@@ -1670,6 +1709,11 @@ void AcpConnection::handleRequestPermission(const QJsonValue &id,
             req.options.append(AcpProtocol::permissionOptionFromJson(v.toObject()));
         }
     }
+    // agy puts its Auto review on the request's _meta; the tool call's is the
+    // fallback in case a version moves it there.
+    req.autoReview = AcpProtocol::antigravityAutoReview(params.value(QStringLiteral("_meta")).toObject());
+    if (!req.autoReview)
+        req.autoReview = AcpProtocol::antigravityAutoReview(toolCall.value(QStringLiteral("_meta")).toObject());
     // Use the JSON-RPC id (stringified) as the requestId we expose externally.
     const QString requestKey = rpcIdKey(id);
     req.requestId = requestKey;
@@ -1713,12 +1757,15 @@ void AcpConnection::respondToPermission(const QString &requestId, const QString 
 
 void AcpConnection::cancelAllPendingPermissions(bool notify)
 {
-    const bool hadAny = !m_pendingPermissions.isEmpty();
-    for (auto it = m_pendingPermissions.begin(); it != m_pendingPermissions.end(); ++it) {
+    if (m_pendingPermissions.isEmpty())
+        return;
+    const auto pending = std::exchange(m_pendingPermissions, {});
+    for (auto it = pending.cbegin(); it != pending.cend(); ++it) {
         it.value()(QStringLiteral("cancelled"), QString());
+        if (notify)
+            emit permissionRequestClosed(it.key());
     }
-    m_pendingPermissions.clear();
-    if (notify && hadAny)
+    if (notify)
         emit pendingPermissionsChanged();
 }
 

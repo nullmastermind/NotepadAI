@@ -957,6 +957,7 @@ AcpToolCallCard::AcpToolCallCard(const AcpProtocol::AcpToolCall &initial, QWidge
     , m_content(initial.content)
     , m_rawInput(initial.rawInput)
     , m_rawOutput(initial.rawOutput)
+    , m_autoReview(initial.autoReview)
 {
     setFrameShape(QFrame::NoFrame);
     setStyleSheet(QStringLiteral(
@@ -1130,6 +1131,10 @@ void AcpToolCallCard::apply(const AcpProtocol::AcpToolCallUpdate &update)
     }
     if (update.backgroundRunning.has_value() && m_backgroundRunning != *update.backgroundRunning) {
         m_backgroundRunning = *update.backgroundRunning;
+        headerChanged = true;
+    }
+    if (update.autoReview.has_value() && m_autoReview != update.autoReview) {
+        m_autoReview = update.autoReview;
         headerChanged = true;
     }
     if (update.content.has_value()) {
@@ -1491,12 +1496,24 @@ void AcpToolCallCard::refreshDuration()
         text = m_subagentToolCount == 1 ? tr("1 tool")
                                         : tr("%1 tools").arg(m_subagentToolCount);
     }
+    // agy ran it without asking (its Auto review approved it). An escalated
+    // review asked the user through the permission prompt: nothing to add.
+    const bool autoApproved = m_autoReview && m_autoReview->approved();
+    if (autoApproved) {
+        if (!text.isEmpty())
+            text += QStringLiteral(" · ");
+        text += tr("Auto-approved");
+    }
     if (show) {
         if (!text.isEmpty())
             text += QStringLiteral(" · ");
         text += AcpProtocol::formatToolDuration(m_durationMs);
     }
     m_durationLabel->setText(text);
+    m_durationLabel->setToolTip(
+        autoApproved ? tr("%1 approved this call without asking you.")
+                           .arg(AcpProtocol::autoReviewModeLabel(*m_autoReview))
+                     : QString());
     m_durationLabel->setVisible(!text.isEmpty());
 }
 

@@ -188,8 +188,13 @@ QJsonObject sessionJson(AiAgentDock *dock, const QString &sessionId, bool detail
                   // What a /wait after a prompt waits for: the turn ended, or
                   // it needs an answer (a permission asked mid-turn included).
                   {QStringLiteral("settled"), !working || waiting}};
-    if (const AcpSessionModel *model = dock->modelFor(sessionId); model && !model->sessionName().isEmpty())
-        o.insert(QStringLiteral("name"), model->sessionName());
+    if (const AcpSessionModel *model = dock->modelFor(sessionId)) {
+        if (!model->sessionName().isEmpty())
+            o.insert(QStringLiteral("name"), model->sessionName());
+        // The agent's own title for the session (session_info_update).
+        if (!model->agentTitle().isEmpty())
+            o.insert(QStringLiteral("title"), model->agentTitle());
+    }
     if (!view)
         return o;
     if (queued > 0)
@@ -227,9 +232,17 @@ QJsonObject sessionJson(AiAgentDock *dock, const QString &sessionId, bool detail
             options.append(QJsonObject{{QStringLiteral("id"), opt.id},
                                        {QStringLiteral("label"), opt.label},
                                        {QStringLiteral("kind"), opt.kind}});
-        o.insert(QStringLiteral("permission"), QJsonObject{{QStringLiteral("title"), req->title},
-                                                           {QStringLiteral("description"), req->description},
-                                                           {QStringLiteral("options"), options}});
+        QJsonObject permission{{QStringLiteral("title"), req->title},
+                               {QStringLiteral("description"), req->description},
+                               {QStringLiteral("options"), options}};
+        // agy: why its Auto review asks (wire shape + the sentence the prompt shows).
+        if (req->autoReview) {
+            QJsonObject review = AcpProtocol::autoReviewToJson(*req->autoReview);
+            if (!req->autoReview->approved())
+                review.insert(QStringLiteral("text"), AcpProtocol::autoReviewEscalationText(*req->autoReview));
+            permission.insert(QStringLiteral("autoReview"), review);
+        }
+        o.insert(QStringLiteral("permission"), permission);
     }
     if (const GrillMeForm::Spec *form = view->pendingFormSpec())
         o.insert(QStringLiteral("form"), formJson(*form));

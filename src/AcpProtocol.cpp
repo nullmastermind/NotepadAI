@@ -18,6 +18,7 @@
 
 #include "AcpProtocol.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QRegularExpression>
@@ -50,6 +51,7 @@ AcpCapabilities parseAgentCapabilities(const QJsonObject &initializeResult)
     const QJsonObject sessionCaps = caps.value(QStringLiteral("sessionCapabilities")).toObject();
     out.sessionResume = sessionCaps.value(QStringLiteral("resume")).isObject();
     out.sessionList = sessionCaps.value(QStringLiteral("list")).isObject();
+    out.sessionClose = sessionCaps.value(QStringLiteral("close")).isObject();
     out.antigravitySystemPromptAppend = caps.value(QStringLiteral("_meta"))
                                             .toObject()
                                             .value(QStringLiteral("antigravity"))
@@ -909,6 +911,141 @@ bool isAntigravityPlaceholderTitle(const QString &name, const QString &title, co
         && title.startsWith(QLatin1String("File "));
 }
 
+std::optional<QList<AcpPlanEntry>> antigravityPlanFromToolCall(const QString &name,
+                                                               const QJsonObject &rawInput)
+{
+    if (name != QLatin1String("update_steps"))
+        return std::nullopt;
+    const QJsonValue steps = rawInput.value(QLatin1String("steps"));
+    if (!steps.isArray())
+        return std::nullopt;
+    const QJsonArray arr = steps.toArray();
+    QList<AcpPlanEntry> plan;
+    plan.reserve(arr.size());
+    for (const QJsonValue &v : arr) {
+        const QJsonObject o = v.toObject();
+        AcpPlanEntry e;
+        e.text = o.value(QLatin1String("title")).toString();
+        if (e.text.isEmpty())
+            continue;
+        e.status = o.value(QLatin1String("status")).toString();
+        if (e.status == QLatin1String("done"))
+            e.status = QStringLiteral("completed");
+        plan.append(std::move(e));
+    }
+    return plan;
+}
+
+bool toolCallUpdateIsAntigravitySubagentLaunch(const QJsonObject &update)
+{
+    if (update.value(QLatin1String("name")).toString() != QLatin1String("invoke_subagent")
+        || update.value(QLatin1String("status")).toString() != QLatin1String("completed")) {
+        return false;
+    }
+    if (!update.value(QLatin1String("content")).toArray().isEmpty())
+        return false;
+    const QJsonValue out = update.value(QLatin1String("rawOutput"));
+    return out.isUndefined() || out.isNull() || (out.isObject() && out.toObject().isEmpty());
+}
+
+QString cleanSessionTitle(const QString &title)
+{
+    constexpr int kMaxChars = 200;
+    QString out = title.simplified();
+    if (out.size() > kMaxChars) {
+        out.truncate(kMaxChars - 1);
+        if (out.back().isHighSurrogate())
+            out.chop(1);
+        out += QChar(0x2026); // …
+    }
+    return out;
+}
+
+std::optional<AcpAutoReview> autoReviewFromJson(const QJsonObject &obj)
+{
+    AcpAutoReview r;
+    r.decision = obj.value(QLatin1String("decision")).toString();
+    if (r.decision.isEmpty())
+        return std::nullopt;
+    r.mode = obj.value(QLatin1String("mode")).toString();
+    // Wire shape: trigger {type, detail}; history keeps the same object.
+    const QJsonObject trigger = obj.value(QLatin1String("trigger")).toObject();
+    r.triggerType = trigger.value(QLatin1String("type")).toString();
+    r.triggerDetail = trigger.value(QLatin1String("detail")).toString();
+    return r;
+}
+
+std::optional<AcpAutoReview> antigravityAutoReview(const QJsonObject &meta)
+{
+    const QJsonValue v = meta.value(QLatin1String("antigravity"))
+                             .toObject()
+                             .value(QLatin1String("autoReview"));
+    if (!v.isObject())
+        return std::nullopt;
+    return autoReviewFromJson(v.toObject());
+}
+
+QJsonObject autoReviewToJson(const AcpAutoReview &review)
+{
+    QJsonObject o{{QStringLiteral("decision"), review.decision}};
+    if (!review.mode.isEmpty())
+        o.insert(QStringLiteral("mode"), review.mode);
+    if (!review.triggerType.isEmpty()) {
+        QJsonObject t{{QStringLiteral("type"), review.triggerType}};
+        if (!review.triggerDetail.isEmpty())
+            t.insert(QStringLiteral("detail"), review.triggerDetail);
+        o.insert(QStringLiteral("trigger"), t);
+    }
+    return o;
+}
+
+QString autoReviewModeLabel(const AcpAutoReview &review)
+{
+    if (review.mode == QLatin1String("accept-edits"))
+        return QCoreApplication::translate("AcpAutoReview", "Accept edits mode");
+    if (review.mode == QLatin1String("auto") || review.mode.isEmpty())
+        return QCoreApplication::translate("AcpAutoReview", "Auto mode");
+    // An unknown mode name, as words: "plan-only" -> "Plan only mode".
+    QString words = review.mode;
+    words.replace(QLatin1Char('-'), QLatin1Char(' ')).replace(QLatin1Char('_'), QLatin1Char(' '));
+    words[0] = words.at(0).toUpper();
+    return QCoreApplication::translate("AcpAutoReview", "%1 mode").arg(words);
+}
+
+QString autoReviewEscalationText(const AcpAutoReview &review)
+{
+    const QString mode = autoReviewModeLabel(review);
+    const QString &t = review.triggerType;
+    QString reason;
+    if (t.isEmpty()) {
+        // No trigger: the generic sentence below.
+    } else if (t == QLatin1String("effective_grant")) {
+        reason = QCoreApplication::translate("AcpAutoReview", "a permission rule requires it");
+    } else if (t == QLatin1String("default_grant")) {
+        reason = QCoreApplication::translate("AcpAutoReview", "the default permissions require it");
+    } else if (t == QLatin1String("cross_project_isolation")) {
+        reason = QCoreApplication::translate("AcpAutoReview", "it reaches into another project");
+    } else if (t == QLatin1String("secure_mode")) {
+        reason = QCoreApplication::translate("AcpAutoReview", "secure mode requires it");
+    } else if (t == QLatin1String("default_fallback")) {
+        reason = QCoreApplication::translate("AcpAutoReview", "no permission rule covers it");
+    } else if (t == QLatin1String("force_ask_hook")) {
+        reason = QCoreApplication::translate("AcpAutoReview", "a hook requires it");
+    } else {
+        reason = t;
+        reason.replace(QLatin1Char('_'), QLatin1Char(' '));
+    }
+    QString text = reason.isEmpty()
+        ? QCoreApplication::translate("AcpAutoReview", "%1 asks you to confirm this.").arg(mode)
+        : QCoreApplication::translate("AcpAutoReview", "%1 asks you because %2.").arg(mode, reason);
+    const QString detail = review.triggerDetail.simplified();
+    if (!detail.isEmpty()) {
+        text.chop(1); // the full stop goes after the detail
+        text += QStringLiteral(" (%1).").arg(detail.left(200));
+    }
+    return text;
+}
+
 QJsonArray ensureDiffContent(const QJsonArray &content,
                              const QJsonObject &rawInput,
                              const QJsonObject &rawOutput)
@@ -1062,6 +1199,8 @@ QJsonObject permissionRequestToJson(const AcpPermissionRequest &req)
         opts.append(permissionOptionToJson(o));
     }
     obj.insert(QStringLiteral("options"), opts);
+    if (req.autoReview)
+        obj.insert(QStringLiteral("autoReview"), autoReviewToJson(*req.autoReview));
     return obj;
 }
 
@@ -1077,6 +1216,8 @@ AcpPermissionRequest permissionRequestFromJson(const QJsonObject &obj)
             r.options.append(permissionOptionFromJson(v.toObject()));
         }
     }
+    if (const QJsonValue review = obj.value(QStringLiteral("autoReview")); review.isObject())
+        r.autoReview = autoReviewFromJson(review.toObject());
     return r;
 }
 
