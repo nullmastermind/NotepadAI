@@ -38,6 +38,7 @@ class ScintillaNext;
 class SessionManager;
 class TranslationManager;
 class AcpAgentManager;
+class AcpTeamManager;
 class ScheduledTaskRunner;
 namespace ai { class CommitMessageGenerator; class CredentialStore; }
 namespace remote { class ExecutionContextRegistry; class SshProfileRegistry; }
@@ -59,6 +60,7 @@ public:
     SessionManager *getSessionManager() const;
     TranslationManager *getTranslationManager() const { return translationManager; };
     AcpAgentManager *getAiAgentManager() const { return aiAgentManager_; }
+    AcpTeamManager *getAiTeamManager() const { return aiTeamManager_; }
     ScheduledTaskRunner *getScheduledTaskRunner() const { return scheduledTaskRunner_; }
     ai::CommitMessageGenerator *getCommitMessageGenerator() const { return commitMessageGenerator_; }
     ai::CredentialStore *getCredentialStore() const { return credentialStore_; }
@@ -124,6 +126,7 @@ private:
     SessionManager *sessionManager;
     TranslationManager *translationManager;
     AcpAgentManager *aiAgentManager_ = nullptr;
+    AcpTeamManager *aiTeamManager_ = nullptr;
     ScheduledTaskRunner *scheduledTaskRunner_ = nullptr;
     ai::CommitMessageGenerator *commitMessageGenerator_ = nullptr;
     ai::CredentialStore *credentialStore_ = nullptr;

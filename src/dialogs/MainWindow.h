@@ -311,6 +311,10 @@ private:
     // Shared spawn chokepoint for AI-menu + tree-context "Open AI in Folder".
     // No-ops on empty agentId/cwd or a missing manager; openAgent nullptr is ignored.
     void openAiAgentAt(const QString &agentId, const QString &cwd, remote::ExecutionContext *ctx);
+    // AI > Start Team in Workspace: one item per team, in the Teams order.
+    void fillStartTeamMenu(bool workspaceOk);
+    // Starts a team run in the active workspace; a problem shows in a message box.
+    void startTeamInWorkspace(const QString &teamId);
     void registerWorkspaceDock(FolderAsWorkspaceDock *dock);
     void openFolderAsWorkspacePath(const QString &dir, bool showGitTab = false);
     // Opens the fuzzy "Recent Workspace" popup over ALL recents (≤100); wired

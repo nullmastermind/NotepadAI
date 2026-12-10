@@ -30,6 +30,7 @@
 #include "AcpPromptQueueStrip.h"
 #include "AcpSessionModel.h"
 #include "AcpSwitchAgent.h"
+#include "AcpTeamWire.h"
 #include "AcpToolCallCard.h"
 #include "AcpTurnFoldRow.h"
 #include "ChatFont.h"
@@ -2789,7 +2790,7 @@ void AcpSessionView::onIsProcessingChanged(bool processing)
     // depends on m_goalRunning, so the union is resolved inside).
     refreshBusyPlaceholder();
 
-    if (!processing && m_promptQueue.size() > 0)
+    if (!processing && (m_promptQueue.size() > 0 || m_idlePromptSupplier))
         scheduleFlushQueuedPrompt();
 }
 
@@ -3131,9 +3132,18 @@ void AcpSessionView::applyMessageMarker(AcpMessageWidget *w, int messageIndex)
 {
     if (!m_model || messageIndex < 0 || messageIndex >= m_model->messages().size())
         return;
-    if (m_model->messages().at(messageIndex).marker == QLatin1String(GrillMeForm::kMarkerAnswers))
+    const QString &marker = m_model->messages().at(messageIndex).marker;
+    if (marker == QLatin1String(GrillMeForm::kMarkerAnswers))
         w->setCollapsedSummary(GrillMeForm::summaryFromAnswersText(w->plainText()),
                                GrillMeForm::answerOverview(w->plainText()));
+    else if (marker == QLatin1String(AcpTeamWire::kMarker))
+        w->setCollapsedSummary(AcpTeamWire::summaryOf(w->plainText()));
+}
+
+void AcpSessionView::offerIdlePrompt()
+{
+    if (m_model && !m_model->isProcessing())
+        scheduleFlushQueuedPrompt();
 }
 
 void AcpSessionView::restoreExpiredForm()
@@ -3397,8 +3407,15 @@ void AcpSessionView::flushQueuedPrompt()
         return;
     const bool processing = m_model->isProcessing();
     auto item = m_promptQueue.takeNextIfIdle(processing);
-    if (!item)
+    if (!item) {
+        // Nothing queued: what the session's idle supplier holds (team messages).
+        // A question form waits for the user's answers first.
+        if (processing || !m_idlePromptSupplier || m_pendingForm || hasUnsentPrompt())
+            return;
+        if (const std::optional<IdlePrompt> idle = m_idlePromptSupplier())
+            dispatchPrompt(idle->text, {}, false, idle->marker, idle->wireText);
         return;
+    }
     refreshQueueStrip();
     const bool fromGoalAgent = item->fromGoalAgent;
     dispatchPrompt(item->text, item->images, fromGoalAgent, item->marker, item->wireText);
@@ -3463,13 +3480,16 @@ void AcpSessionView::dispatchPrompt(const QString &text,
         if (const auto advisorOn = AcpProtocol::parseAdvisorCommand(text))
             m_advisorBtn->setChecked(*advisorOn);
     }
-    const QString wire = applyNewWorktreeInstruction(wireText.isEmpty() ? text : wireText);
+    QString wire = applyNewWorktreeInstruction(wireText.isEmpty() ? text : wireText);
+    if (m_wireDecorator)
+        wire = m_wireDecorator(wire);
     m_model->appendUserMessage(text, images, fromGoalAgent, marker);
     QList<QPair<QByteArray, QString>> imageList;
     imageList.reserve(images.size());
     for (const auto &p : images)
         imageList.append(p);
     m_connection->sendPrompt(wire, imageList);
+    emit promptDispatched(marker, fromGoalAgent);
     m_currentGroupCards.clear();
     emit inputFocused();
     m_stickToBottom = true;

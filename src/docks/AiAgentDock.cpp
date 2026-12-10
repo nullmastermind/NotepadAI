@@ -223,6 +223,9 @@ void AiAgentDock::wireSlotSignals(Slot &slot)
                 this, &AiAgentDock::onWorkChanged, Qt::UniqueConnection);
         connect(slot.connection, &AcpConnection::asyncTasksChanged,
                 this, &AiAgentDock::onWorkChanged, Qt::UniqueConnection);
+        // A team run's orchestrator works while its members do.
+        connect(slot.connection, &AcpConnection::externalWorkChanged,
+                this, &AiAgentDock::onWorkChanged, Qt::UniqueConnection);
     }
     if (slot.view) {
         connect(slot.view, &AcpSessionView::waitingChanged,
@@ -802,11 +805,17 @@ void AiAgentDock::closeEvent(QCloseEvent *event)
     if (m_slots.size() <= 1) {
         Slot *slot = currentSlot();
         const QString id = slot ? slot->sessionId : QString();
-        if (slot && slot->model && slot->model->isProcessing()) {
-            if (!confirmCloseWhileRunning()) {
-                event->ignore();
-                return;
-            }
+        const bool running = slot && slot->model && slot->model->isProcessing();
+        if (running && !confirmCloseWhileRunning()) {
+            event->ignore();
+            return;
+        }
+        // Asked last, so its recorded decision is always followed by the close.
+        if (!id.isEmpty() && m_agentManager && !m_agentManager->confirmClose(id, this)) {
+            event->ignore();
+            return;
+        }
+        if (running) {
             slot = slotById(id);
             if (!slot) {
                 event->accept();
@@ -1045,9 +1054,15 @@ bool AiAgentDock::tryCloseSlot(int index)
         return false;
 
     const QString id = m_slots[index].sessionId;
-    if (m_slots[index].model && m_slots[index].model->isProcessing()) {
-        if (!confirmCloseWhileRunning())
-            return false;
+    const bool running = m_slots[index].model && m_slots[index].model->isProcessing();
+    if (running && !confirmCloseWhileRunning())
+        return false;
+    // A team run's orchestrator asks what becomes of its members, last, so a
+    // decision it records is always followed by the close. Dialogs ran:
+    // re-fetch the slot by id.
+    if (m_agentManager && !m_agentManager->confirmClose(id, this))
+        return false;
+    if (running) {
         Slot *slot = slotById(id);
         if (!slot)
             return true;

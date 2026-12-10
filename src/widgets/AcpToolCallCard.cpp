@@ -19,6 +19,7 @@
 #include "AcpToolCallCard.h"
 
 #include "AcpDiffStat.h"
+#include "AcpTeamWire.h"
 #include "GrillMeForm.h"
 #include "MarkdownView.h"
 
@@ -1233,6 +1234,16 @@ QString AcpToolCallCard::enrichedTitle(const AcpProtocol::AcpToolCall &tc)
         if (count == 0)
             return tr("Asking you");
         return count == 1 ? tr("Asked you a question") : tr("Asked you %1 questions").arg(count);
+    }
+
+    // A team message (ADR 0008): "→ backend: first line".
+    if (AcpTeamWire::isSendMessageCall(tc.name, tc.title, tc.rawInput)) {
+        const QJsonObject args = AcpTeamWire::arguments(tc.rawInput, tc.rawOutput);
+        const QString to = AcpTeamWire::recipient(args);
+        const QString body = firstLine(AcpTeamWire::body(args));
+        if (to.isEmpty())
+            return tr("Team message");
+        return body.isEmpty() ? QStringLiteral("→ %1").arg(to) : QStringLiteral("→ %1: %2").arg(to, body);
     }
 
     // omp's task: one call starts every subagent it lists.

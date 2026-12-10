@@ -21,6 +21,7 @@
 #include "AcpConversationCopy.h"
 #include "AcpSessionModel.h"
 #include "AcpSwitchAgent.h"
+#include "AcpTeamManager.h"
 #include "ApplicationSettings.h"
 #include "GoalAgent.h"
 #include "GoalAgentSettings.h"
@@ -442,6 +443,48 @@ Arg sessionArgSpec()
 
 } // namespace
 
+QString Registrar::aiCwdArg(const CommandContext &ctx, MainWindow *w, remote::ExecutionContext **context)
+{
+    *context = nullptr;
+    FolderAsWorkspaceDock *ws = ctx.has(QStringLiteral("workspace")) ? workspaceArg(ctx, w) : w->activeWorkspaceDock();
+    if (ctx.has(QStringLiteral("workspace")) && !ws)
+        return QString();
+    const QString root = ws ? ws->rootPath() : QString();
+    QString cwd;
+    if (remote::isSshUri(root)) {
+        remote::ExecutionContextRegistry *contexts = w->app->getExecutionContextRegistry();
+        *context = contexts ? contexts->remoteContext(remote::parseSshUri(root).profileId) : nullptr;
+        cwd = *context ? TerminalCwdResolver::resolveWorkspaceForContext(*context, root) : QString();
+        if (cwd.isEmpty()) {
+            ctx.fail(409, QStringLiteral("the SSH workspace %1 is not connected").arg(root));
+            return QString();
+        }
+        if (const QString sub = ctx.str(QStringLiteral("cwd")); !sub.isEmpty())
+            cwd = sub.startsWith(QLatin1Char('/')) ? sub : QDir::cleanPath(cwd + QLatin1Char('/') + sub);
+        return cwd;
+    }
+    const QString sub = QDir::fromNativeSeparators(ctx.str(QStringLiteral("cwd")));
+    cwd = sub.isEmpty() ? root
+                        : QDir::cleanPath(QDir::isRelativePath(sub) && !root.isEmpty() ? root + QLatin1Char('/') + sub
+                                                                                       : sub);
+    if (cwd.isEmpty()) {
+        ctx.fail(409, QStringLiteral("no workspace is open; pass `cwd` or open one with workspace.open"),
+                 {{QStringLiteral("needs"), QStringLiteral("cwd")}});
+        return QString();
+    }
+    if (!QFileInfo(cwd).isDir()) {
+        ctx.fail(404, QStringLiteral("no folder %1").arg(cwd));
+        return QString();
+    }
+    return cwd;
+}
+
+QJsonObject Registrar::aiSessionJson(MainWindow *w, const QString &sessionId)
+{
+    AiAgentDock *dock = dockOfSession(w, sessionId);
+    return dock ? sessionJson(dock, sessionId, false) : QJsonObject{{QStringLiteral("session"), sessionId}};
+}
+
 void Registrar::ai()
 {
     // The session `session` names, else the one in front of the active AI panel.
@@ -539,38 +582,10 @@ void Registrar::ai()
                 ctx.fail(404, QStringLiteral("no agent '%1'; ai.agents lists them").arg(agentId));
                 return;
             }
-            FolderAsWorkspaceDock *ws = ctx.has(QStringLiteral("workspace")) ? workspaceArg(ctx, w) : w->activeWorkspaceDock();
-            if (ctx.has(QStringLiteral("workspace")) && !ws)
-                return;
-            const QString root = ws ? ws->rootPath() : QString();
             remote::ExecutionContext *context = nullptr;
-            QString cwd;
-            if (remote::isSshUri(root)) {
-                remote::ExecutionContextRegistry *contexts = w->app->getExecutionContextRegistry();
-                context = contexts ? contexts->remoteContext(remote::parseSshUri(root).profileId) : nullptr;
-                cwd = context ? TerminalCwdResolver::resolveWorkspaceForContext(context, root) : QString();
-                if (cwd.isEmpty()) {
-                    ctx.fail(409, QStringLiteral("the SSH workspace %1 is not connected").arg(root));
-                    return;
-                }
-                if (const QString sub = ctx.str(QStringLiteral("cwd")); !sub.isEmpty())
-                    cwd = sub.startsWith(QLatin1Char('/')) ? sub : QDir::cleanPath(cwd + QLatin1Char('/') + sub);
-            } else {
-                const QString sub = QDir::fromNativeSeparators(ctx.str(QStringLiteral("cwd")));
-                cwd = sub.isEmpty() ? root
-                                    : QDir::cleanPath(QDir::isRelativePath(sub) && !root.isEmpty()
-                                                          ? root + QLatin1Char('/') + sub
-                                                          : sub);
-                if (cwd.isEmpty()) {
-                    ctx.fail(409, QStringLiteral("no workspace is open; pass `cwd` or open one with workspace.open"),
-                             {{QStringLiteral("needs"), QStringLiteral("cwd")}});
-                    return;
-                }
-                if (!QFileInfo(cwd).isDir()) {
-                    ctx.fail(404, QStringLiteral("no folder %1").arg(cwd));
-                    return;
-                }
-            }
+            const QString cwd = aiCwdArg(ctx, w, &context);
+            if (cwd.isEmpty())
+                return;
             AiAgentDock *dock = manager->openAgent(agentId, cwd, true, context);
             if (!dock) {
                 ctx.fail(422, QStringLiteral("the agent could not be started"));
@@ -1100,18 +1115,31 @@ void Registrar::ai()
         });
 
     add(QStringLiteral("ai.close"), QStringLiteral("Close a session (its agent stops; history is kept)"), true,
-        {sessionArgSpec(), optional(QStringLiteral("force"), ArgType::Bool, QStringLiteral("close even while it works"))},
+        {sessionArgSpec(), optional(QStringLiteral("force"), ArgType::Bool, QStringLiteral("close even while it works")),
+         oneOf(QStringLiteral("members"), {QStringLiteral("close"), QStringLiteral("keep")},
+               QStringLiteral("closing a team run's orchestrator ends the run: close its member sessions too, or "
+                              "keep them as ordinary sessions"))},
         [w = w, sessionArg, idOf](const CommandContext &ctx) {
             AiAgentDock *dock = nullptr;
             AcpSessionView *view = sessionArg(ctx, &dock);
             if (!view)
                 return;
             const QString id = idOf(dock, view);
+            AcpTeamManager *teams = w->app->getAiTeamManager();
+            const bool asksMembers = teams && teams->needsMembersDecision(id);
+            if (asksMembers && !ctx.has(QStringLiteral("members"))) {
+                ctx.fail(409, QStringLiteral("this orchestrator's team run has member sessions; pass members: close "
+                                             "or keep"),
+                         {{QStringLiteral("needs"), QStringLiteral("members")}});
+                return;
+            }
             if (dock->isSessionBusy(id) && !ctx.flag(QStringLiteral("force"))) {
                 ctx.fail(409, QStringLiteral("the session is working; pass force: true to stop and close it"),
                          {{QStringLiteral("needs"), QStringLiteral("force")}});
                 return;
             }
+            if (asksMembers)
+                teams->setMembersDecision(id, ctx.str(QStringLiteral("members")) == QLatin1String("close"));
             dock->stopGoalForSession(id);
             w->app->getAiAgentManager()->closeSession(id);
             ctx.ok({{QStringLiteral("closed"), id}});

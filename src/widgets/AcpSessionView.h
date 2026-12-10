@@ -32,6 +32,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 #include "AcpDiffStat.h"
 #include "AcpErrorClassifier.h"
@@ -202,7 +203,33 @@ public:
     QString pickPrewalk(const QString &modelId);
     QString prewalkTarget() const;
 
+    // --- Team runs (ADR 0008) ----------------------------------------------
+    struct IdlePrompt
+    {
+        QString text;     // the bubble
+        QString marker;
+        QString wireText; // what the agent receives
+    };
+    // Asked when the session is idle and the queue is empty (prompts the user
+    // queued go first): a prompt to send now, e.g. team messages. Never asked
+    // while a question form waits for answers.
+    void setIdlePromptSupplier(std::function<std::optional<IdlePrompt>()> supplier)
+    {
+        m_idlePromptSupplier = std::move(supplier);
+    }
+    // The supplier has something: ask it once the session is idle.
+    void offerIdlePrompt();
+    // Rewrites the wire text of every prompt sent (the team briefing rides on
+    // the first one). The bubble keeps the original text.
+    void setWireDecorator(std::function<QString(const QString &)> decorator)
+    {
+        m_wireDecorator = std::move(decorator);
+    }
+
 signals:
+    // A prompt went to the agent (marker empty and not from the goal agent:
+    // the user's, or a host prompt without a marker).
+    void promptDispatched(const QString &marker, bool fromGoalAgent);
     // Improve prompt ended: the improved text (now in the composer), or the error.
     void improveSettled(bool ok, const QString &textOrError);
     void retryRequested();
@@ -536,6 +563,8 @@ private:
     AcpPromptQueue m_promptQueue;
     AcpPromptQueueStrip *m_queueStrip = nullptr;
     bool m_flushQueuedScheduled = false;
+    std::function<std::optional<IdlePrompt>()> m_idlePromptSupplier;
+    std::function<QString(const QString &)> m_wireDecorator;
     QPushButton *m_sendBtn = nullptr;
     QPushButton *m_cancelBtn = nullptr;
     QToolButton *m_attachBtn = nullptr;

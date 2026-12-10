@@ -247,6 +247,20 @@ void AcpSessionModel::setPrewalkModel(const QString &model)
     schedulePersistIfNeeded();
 }
 
+void AcpSessionModel::setTeamInfo(const TeamInfo &info)
+{
+    m_teamInfo = info;
+    schedulePersistIfNeeded();
+}
+
+void AcpSessionModel::setTeamBriefed()
+{
+    if (m_teamInfo.isEmpty() || m_teamInfo.briefed)
+        return;
+    m_teamInfo.briefed = true;
+    schedulePersistIfNeeded();
+}
+
 void AcpSessionModel::setSelectionOverride(std::optional<SelectionOverride> selection)
 {
     const bool had = m_selectionOverride.has_value();
@@ -304,6 +318,12 @@ void AcpSessionModel::loadFromDisk()
     m_agentTitle = obj.value(QStringLiteral("agentTitle")).toString();
     if (const QJsonValue prewalk = obj.value(QStringLiteral("prewalkModel")); prewalk.isString())
         m_prewalkModel = prewalk.toString();
+    if (const QJsonObject team = obj.value(QStringLiteral("team")).toObject(); !team.isEmpty()) {
+        m_teamInfo.runId = team.value(QStringLiteral("run")).toString();
+        m_teamInfo.participant = team.value(QStringLiteral("participant")).toString();
+        m_teamInfo.team = team.value(QStringLiteral("definition")).toObject();
+        m_teamInfo.briefed = team.value(QStringLiteral("briefed")).toBool();
+    }
     const QJsonObject meta = obj.value(QStringLiteral("agentMeta")).toObject();
     if (!meta.isEmpty()) {
         for (const auto cv : meta.value(QStringLiteral("commands")).toArray()) {
@@ -469,6 +489,13 @@ QJsonObject AcpSessionModel::toHistoryJson() const
         obj.insert(QStringLiteral("agentTitle"), m_agentTitle);
     if (m_prewalkModel)
         obj.insert(QStringLiteral("prewalkModel"), *m_prewalkModel);
+    if (!m_teamInfo.isEmpty()) {
+        obj.insert(QStringLiteral("team"),
+                   QJsonObject{{QStringLiteral("run"), m_teamInfo.runId},
+                               {QStringLiteral("participant"), m_teamInfo.participant},
+                               {QStringLiteral("definition"), m_teamInfo.team},
+                               {QStringLiteral("briefed"), m_teamInfo.briefed}});
+    }
     // Prewalk switched: record the selection the session goes back to. Copies
     // the options only then.
     const QString *model = &m_currentModelId;

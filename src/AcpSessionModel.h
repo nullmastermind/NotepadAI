@@ -141,6 +141,21 @@ public:
         QHash<QString, QString> configValues;
     };
     void setSelectionOverride(std::optional<SelectionOverride> selection);
+    // The team run this session belongs to (GLOSSARY "Team run"): run id,
+    // participant name (`orchestrator` or a member), the team snapshot taken
+    // at run start, and whether the briefing went out. Persisted so a
+    // restored session rejoins its run. Empty runId = no team.
+    struct TeamInfo
+    {
+        QString runId;
+        QString participant;
+        QJsonObject team; // AcpTeam::toJson snapshot
+        bool briefed = false;
+        bool isEmpty() const { return runId.isEmpty(); }
+    };
+    const TeamInfo &teamInfo() const { return m_teamInfo; }
+    void setTeamInfo(const TeamInfo &info);
+    void setTeamBriefed();
 
     bool isProcessing() const { return m_isProcessing; }
     // Live background tasks (Claude Code async tasks). Independent of
@@ -279,6 +294,7 @@ private:
     QString m_agentTitle;
     std::optional<QString> m_prewalkModel;
     std::optional<SelectionOverride> m_selectionOverride;
+    TeamInfo m_teamInfo;
     QString m_historyDirOverride; // empty = use default AppDataLocation
 
     AcpHistoryStore *m_historyStore = nullptr; // non-owning

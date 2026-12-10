@@ -25,6 +25,7 @@
 #include "AcpOpenSessions.h"
 #include "AcpAgentRegistry.h"
 #include "AcpHistoryStore.h"
+#include "AcpSessionModel.h"
 #include "AiAgentDock.h"
 #include "ApplicationSettings.h"
 #include "DataPaths.h"
@@ -46,6 +47,7 @@ private slots:
     void runHeadlessPrompt_doesNotOpenDock_closeSessionFreesImmediately();
     void openAgent_groupsByCwd_andRaiseFlag();
     void openSessions_persistAndRestoreDormant();
+    void teamSession_mcpHookOptionsAndLifecycleSignals();
 
 private:
     QTemporaryDir tempDir;
@@ -303,4 +305,83 @@ void TestAcpAgentManager::openSessions_persistAndRestoreDormant()
 }
 
 QTEST_MAIN(TestAcpAgentManager)
+void TestAcpAgentManager::teamSession_mcpHookOptionsAndLifecycleSignals()
+{
+    ApplicationSettings settings;
+    AcpAgentDefinition def;
+    def.id = QStringLiteral("test-team");
+    def.name = QStringLiteral("Team agent");
+    def.command = QStringLiteral("definitely-not-a-real-binary-xyz");
+    def.interactiveQuestions = true;
+    QTemporaryDir workDir;
+    QVERIFY(workDir.isValid());
+
+    AcpAgentManager manager(&settings);
+    QVERIFY(manager.registry()->addAgent(def));
+    // The team manager's hook: a team server, and no question forms for members.
+    manager.setMcpServersHook([](const AcpSessionModel &model, bool, bool *questionForms) {
+        if (model.teamInfo().isEmpty())
+            return QJsonArray();
+        if (model.teamInfo().participant != QLatin1String("orchestrator"))
+            *questionForms = false;
+        return QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("team")}}};
+    });
+    QSignalSpy attached(&manager, &AcpAgentManager::sessionAttached);
+    QSignalSpy closing(&manager, &AcpAgentManager::sessionClosing);
+    QSignalSpy replaced(&manager, &AcpAgentManager::sessionReplaced);
+
+    auto serverNames = [&manager](const QString &sessionId) {
+        QStringList names;
+        for (const QJsonValue &v : manager.connectionFor(sessionId)->mcpServersForTest())
+            names.append(v.toObject().value(QStringLiteral("name")).toString());
+        return names;
+    };
+
+    AcpAgentManager::OpenOptions member;
+    member.sessionName = QStringLiteral("backend");
+    member.team = {QStringLiteral("run-1"), QStringLiteral("backend"), QJsonObject{{QStringLiteral("name"), "T"}}, true};
+    AiAgentDock *dock = manager.openAgent(def.id, workDir.path(), false, nullptr, false, &member);
+    QVERIFY(dock);
+    QCOMPARE(attached.count(), 1);
+    const QString memberId = attached.at(0).at(0).toString();
+    QCOMPARE(serverNames(memberId), QStringList{QStringLiteral("team")});
+    QCOMPARE(manager.modelFor(memberId)->sessionName(), QStringLiteral("backend"));
+    QCOMPARE(manager.modelFor(memberId)->teamInfo().runId, QStringLiteral("run-1"));
+    QCOMPARE(manager.dockOf(memberId), dock);
+
+    AcpAgentManager::OpenOptions orchestrator;
+    orchestrator.team = {QStringLiteral("run-1"), QStringLiteral("orchestrator"), QJsonObject(), false};
+    manager.openAgent(def.id, workDir.path(), false, nullptr, true, &orchestrator);
+    QCOMPARE(attached.count(), 2);
+    const QStringList orchestratorServers = serverNames(attached.at(1).at(0).toString());
+    QVERIFY(orchestratorServers.contains(QStringLiteral("team")));
+    QCOMPARE(orchestratorServers.size(), 2); // + grill_me
+
+    // Restart keeps the session in its run under its name; the new
+    // conversation is briefed again.
+    const QString restarted = manager.restartSession(memberId);
+    QVERIFY(!restarted.isEmpty());
+    QCOMPARE(replaced.count(), 1);
+    QCOMPARE(replaced.at(0).at(0).toString(), memberId);
+    QCOMPARE(replaced.at(0).at(1).toString(), restarted);
+    QCOMPARE(attached.last().at(0).toString(), restarted);
+    const AcpSessionModel::TeamInfo info = manager.modelFor(restarted)->teamInfo();
+    QCOMPARE(info.participant, QStringLiteral("backend"));
+    QVERIFY(!info.briefed);
+    QCOMPARE(manager.modelFor(restarted)->sessionName(), QStringLiteral("backend"));
+    QCOMPARE(serverNames(restarted), QStringList{QStringLiteral("team")});
+
+    // A plain session gets only grill_me.
+    manager.openAgent(def.id, workDir.path());
+    QCOMPARE(serverNames(attached.last().at(0).toString()).size(), 1);
+
+    // Closing asks the hook-holders first, and says so.
+    manager.setBeforeCloseHook([](const QString &, QWidget *) { return false; });
+    QVERIFY(!manager.confirmClose(restarted, nullptr));
+    manager.closeSession(restarted);
+    QCOMPARE(closing.count(), 1);
+    QCOMPARE(closing.at(0).at(0).toString(), restarted);
+    manager.shutdown();
+}
+
 #include "test_acp_agent_manager.moc"

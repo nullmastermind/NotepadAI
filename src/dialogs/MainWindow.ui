@@ -379,9 +379,15 @@
       <string>Open AI Agent in Folder</string>
      </property>
     </widget>
+    <widget class="QMenu" name="menuStartTeam">
+     <property name="title">
+      <string>Start Team in Workspace</string>
+     </property>
+    </widget>
     <addaction name="menuOpenAiAgentInWorkspace"/>
     <addaction name="menuOpenAiAgentInFolder"/>
     <addaction name="actionNewAiTab"/>
+    <addaction name="menuStartTeam"/>
     <addaction name="separator"/>
     <addaction name="actionScheduleTasks"/>
     <addaction name="actionAiAgents"/>

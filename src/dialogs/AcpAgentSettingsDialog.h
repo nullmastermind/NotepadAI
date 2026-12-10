@@ -25,6 +25,7 @@
 #include "AcpAgentDefinition.h"
 
 class AcpAgentRegistry;
+class AcpTeamRegistry;
 class ApplicationSettings;
 class QComboBox;
 class QPlainTextEdit;
@@ -43,6 +44,9 @@ public:
                                    ApplicationSettings *appSettings = nullptr,
                                    QWidget *parent = nullptr);
     ~AcpAgentSettingsDialog() override;
+
+    // Adds the Teams tab (after Agents) editing `teams`.
+    void addTeamsPage(AcpTeamRegistry *teams);
 
 protected:
     void changeEvent(QEvent *event) override;

@@ -84,18 +84,20 @@ AcpAgentManager::~AcpAgentManager()
     shutdown();
 }
 
-namespace {
-
-// Question forms: the grill_me MCP server. Only for sessions with a chat view
-// (never headless/judge).
-void configureInteractiveQuestions(AcpConnection *conn, bool enabled, bool remote)
+// Question forms (the grill_me MCP server) and, for a team run's session, the
+// team server (ADR 0008). Only for sessions with a chat view (never
+// headless/judge).
+void AcpAgentManager::configureMcpServers(AcpConnection *conn, bool questionForms, bool remote,
+                                          const AcpSessionModel *model) const
 {
-    if (!enabled)
-        return;
-    conn->setMcpServers(QJsonArray{GrillMeMcp::serverEntry(remote)});
+    QJsonArray servers;
+    if (model && m_mcpServersHook)
+        servers = m_mcpServersHook(*model, remote, &questionForms);
+    if (questionForms)
+        servers.prepend(GrillMeMcp::serverEntry(remote));
+    if (!servers.isEmpty())
+        conn->setMcpServers(servers);
 }
-
-} // namespace
 
 AiAgentDock *AcpAgentManager::dockForGroup(const QString &groupKey) const
 {
@@ -104,7 +106,7 @@ AiAgentDock *AcpAgentManager::dockForGroup(const QString &groupKey) const
 
 AiAgentDock *AcpAgentManager::openAgent(const QString &agentId, const QString &workingDirectory,
                                         bool recordAsLastUsed, remote::ExecutionContext *context,
-                                        bool raiseNewSession)
+                                        bool raiseNewSession, const OpenOptions *options)
 {
     AcpAgentDefinition agent = m_registry->agent(agentId);
     if (agent.id.isEmpty()) {
@@ -150,10 +152,14 @@ AiAgentDock *AcpAgentManager::openAgent(const QString &agentId, const QString &w
     // Remote (capture-at-spawn): the connection probes the binary on
     // `context`'s host, then builds the SSH transport via the injected factory
     // with projectId as the remote cwd.
-    AcpConnection *conn = newConnection(agent, isRemote ? context : nullptr);
-
     auto *model = new AcpSessionModel(sessionId, projectId, /*historyDirOverride=*/QString(), this);
     model->setHistoryStore(m_historyStore);
+    if (options) {
+        model->setSessionName(options->sessionName);
+        if (!options->team.isEmpty())
+            model->setTeamInfo(options->team);
+    }
+    AcpConnection *conn = newConnection(agent, isRemote ? context : nullptr, model);
 
     wireConnectionToModel(conn, model);
 
@@ -168,6 +174,7 @@ AiAgentDock *AcpAgentManager::openAgent(const QString &agentId, const QString &w
         session.dock = existing;
         m_sessions.insert(sessionId, session);
         emit agentOpened(sessionId, existing);
+        emit sessionAttached(sessionId);
         conn->spawn(agent, projectId);
         schedulePersistOpenSessions();
         qCInfo(lcAcpManager) << "openAgent: appended session" << sessionId
@@ -187,6 +194,7 @@ AiAgentDock *AcpAgentManager::openAgent(const QString &agentId, const QString &w
     m_sessions.insert(sessionId, session);
 
     emit agentOpened(sessionId, dock);
+    emit sessionAttached(sessionId);
 
     // Spawn last — so the dock + model are already wired and ready to receive
     // signals by the time initialize/session/new complete.
@@ -301,6 +309,12 @@ void AcpAgentManager::closeSession(const QString &sessionId)
     }
 
     abortSwitch(sessionId);
+    if (!it->headless) {
+        emit sessionClosing(sessionId);
+        it = m_sessions.find(sessionId);
+        if (it == m_sessions.end())
+            return;
+    }
     Session session = it.value();
     m_sessions.erase(it);
     if (session.dock)
@@ -366,6 +380,14 @@ QString AcpAgentManager::restartSession(const QString &oldSessionId)
     auto *newModel = new AcpSessionModel(newSessionId, workingDir,
                                          /*historyDirOverride=*/QString(), this);
     newModel->setHistoryStore(m_historyStore);
+    // A team run's session stays in its run under the same name; the new
+    // conversation gets the briefing again.
+    if (old.model && !old.model->teamInfo().isEmpty()) {
+        AcpSessionModel::TeamInfo team = old.model->teamInfo();
+        team.briefed = false;
+        newModel->setTeamInfo(team);
+        newModel->setSessionName(old.model->sessionName());
+    }
     wireConnectionToModel(newConn, newModel);
 
     // Persist an empty record for the new session BEFORE deleting the old —
@@ -416,12 +438,13 @@ QString AcpAgentManager::restartSession(const QString &oldSessionId)
         }
         // Pick up a settings change made since the first spawn.
         const AcpAgentDefinition latest = m_registry->agent(agent.id);
-        configureInteractiveQuestions(newConn,
-                                      latest.id.isEmpty() ? agent.interactiveQuestions
-                                                          : latest.interactiveQuestions,
-                                      isRemote);
+        configureMcpServers(newConn,
+                            latest.id.isEmpty() ? agent.interactiveQuestions : latest.interactiveQuestions,
+                            isRemote, newModel);
         newConn->spawn(agent, workingDir);
     }
+    emit sessionReplaced(oldSessionId, newSessionId);
+    emit sessionAttached(newSessionId);
 
     qCInfo(lcAcpManager) << "restartSession: replaced" << oldSessionId
                          << "with" << newSessionId
@@ -439,6 +462,12 @@ AcpSessionModel *AcpAgentManager::modelFor(const QString &sessionId) const
 {
     auto it = m_sessions.constFind(sessionId);
     return (it == m_sessions.cend()) ? nullptr : it.value().model;
+}
+
+AiAgentDock *AcpAgentManager::dockOf(const QString &sessionId) const
+{
+    auto it = m_sessions.constFind(sessionId);
+    return (it == m_sessions.cend()) ? nullptr : it.value().dock.data();
 }
 
 bool AcpAgentManager::sessionIsBusy(const QString &sessionId) const
@@ -636,7 +665,8 @@ void AcpAgentManager::teardownSession(Session &session)
 // ---------- Shared construction ------------------------------------------
 
 AcpConnection *AcpAgentManager::newConnection(const AcpAgentDefinition &agent,
-                                              remote::ExecutionContext *remoteContext)
+                                              remote::ExecutionContext *remoteContext,
+                                              const AcpSessionModel *model)
 {
     auto *conn = new AcpConnection(this);
     QPointer<AcpAgentRegistry> registryGuard(m_registry);
@@ -647,7 +677,7 @@ AcpConnection *AcpAgentManager::newConnection(const AcpAgentDefinition &agent,
     // Set before spawn(): the connection captures its host at spawn time.
     if (isRemote)
         conn->setRemoteSpawn(remoteContext, m_remoteChannelBuilder);
-    configureInteractiveQuestions(conn, agent.interactiveQuestions, isRemote);
+    configureMcpServers(conn, agent.interactiveQuestions, isRemote, model);
     return conn;
 }
 
@@ -777,12 +807,14 @@ void AcpAgentManager::startSwitchTarget(const QString &sessionId, bool resume, c
     if (opIt == m_switching.end())
         return;
     const AcpAgentDefinition target = opIt->targetAgent;
-    AcpConnection *conn = newConnection(target, nullptr); // local only (blockReason)
+    const auto sit = m_sessions.constFind(sessionId);
+    const AcpSessionModel *model = sit != m_sessions.constEnd() ? sit->model : nullptr;
+    AcpConnection *conn = newConnection(target, nullptr, model); // local only (blockReason)
     if (resume)
         conn->setResumeSessionId(acpSessionId);
     // Wired to the model only on commit, but the name must ride on the resume.
-    if (const auto sit = m_sessions.constFind(sessionId); sit != m_sessions.constEnd() && sit->model)
-        conn->setSessionName(sit->model->sessionName());
+    if (model)
+        conn->setSessionName(model->sessionName());
     opIt->target = conn;
 
     // Not wired to the model or view until it has resumed: a failure must
@@ -835,6 +867,7 @@ void AcpAgentManager::commitSwitch(const QString &sessionId, AcpConnection *targ
         old->cancelPrompt();
         old->deleteLater();
     }
+    emit sessionConnectionReplaced(sessionId);
     schedulePersistOpenSessions();
     qCInfo(lcAcpManager) << "switchAgent: committed" << sessionId << "->" << op.targetAgent.id;
 }
@@ -959,7 +992,7 @@ QList<AiAgentDock *> AcpAgentManager::restoreOpenSessions(const ContextResolver 
             }
             auto *model = new AcpSessionModel(saved.id, group.cwd, /*historyDirOverride=*/QString(), this);
             model->setHistoryStore(m_historyStore);
-            AcpConnection *conn = newConnection(agent, isRemote ? context : nullptr);
+            AcpConnection *conn = newConnection(agent, isRemote ? context : nullptr, model);
             wireConnectionToModel(conn, model);
             // Its agent starts on the first prompt. A conversation resumes the
             // agent's own session; one that cannot must say so rather than
@@ -983,6 +1016,7 @@ QList<AiAgentDock *> AcpAgentManager::restoreOpenSessions(const ContextResolver 
             }
             session.dock = dock;
             m_sessions.insert(saved.id, session);
+            emit sessionAttached(saved.id);
         }
         if (dock) {
             // By id: skipped sessions or slots already in the dock shift indexes.

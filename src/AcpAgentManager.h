@@ -20,6 +20,7 @@
 #define ACP_AGENT_MANAGER_H
 
 #include <QHash>
+#include <QJsonArray>
 #include <QList>
 #include <QLoggingCategory>
 #include <QObject>
@@ -31,13 +32,14 @@
 #include <functional>
 
 #include "AcpConnection.h" // AcpConnection::RemoteChannelBuilder
+#include "AcpSessionModel.h" // AcpSessionModel::TeamInfo
 
 class QThread;
 class QTimer;
+class QWidget;
 
 class AcpAgentRegistry;
 class AcpHistoryStore;
-class AcpSessionModel;
 class AiAgentDock;
 class ApplicationSettings;
 
@@ -101,10 +103,19 @@ public:
     // which most includers of this header do not have.
     AiAgentDock *dockForGroup(const QString &groupKey) const;
 
+    // What a new session starts with besides its agent: its name and, for a
+    // team run's session, the run it belongs to (set before the spawn, so the
+    // team MCP server rides on session/new).
+    struct OpenOptions
+    {
+        QString sessionName;
+        AcpSessionModel::TeamInfo team;
+    };
     AiAgentDock *openAgent(const QString &agentId, const QString &workingDirectory,
                            bool recordAsLastUsed = false,
                            remote::ExecutionContext *context = nullptr,
-                           bool raiseNewSession = true);
+                           bool raiseNewSession = true,
+                           const OpenOptions *options = nullptr);
 
     // Spawn an agent with no dock (no chat UI). After initialize, sends `prompt`
     // and tears the session down when the turn ends, the process exits, or an
@@ -170,6 +181,21 @@ public:
 
     AcpConnection *connectionFor(const QString &sessionId) const;
     AcpSessionModel *modelFor(const QString &sessionId) const;
+    // The project dock showing `sessionId`, if any.
+    AiAgentDock *dockOf(const QString &sessionId) const;
+
+    // Team runs (ADR 0008), set by the team manager. `servers` gives a
+    // session's extra MCP servers (the team server) and may turn its question
+    // forms off (members never ask the user).
+    using McpServersHook = std::function<QJsonArray(const AcpSessionModel &model, bool remote, bool *questionForms)>;
+    void setMcpServersHook(McpServersHook hook) { m_mcpServersHook = std::move(hook); }
+    // Asked before a session the user closes goes; false keeps it open.
+    using BeforeCloseHook = std::function<bool(const QString &sessionId, QWidget *parent)>;
+    void setBeforeCloseHook(BeforeCloseHook hook) { m_beforeCloseHook = std::move(hook); }
+    bool confirmClose(const QString &sessionId, QWidget *parent) const
+    {
+        return !m_beforeCloseHook || m_beforeCloseHook(sessionId, parent);
+    }
     bool sessionIsBusy(const QString &sessionId) const;
 
     // Flush the history worker and quit its thread. Called from
@@ -190,6 +216,16 @@ signals:
     // or gate themselves (the usage chip does).
     void agentTurnEnded();
 
+    // A session has its model, connection and dock slot (opened, restored or
+    // the new half of a restart).
+    void sessionAttached(const QString &sessionId);
+    // closeSession is about to tear `sessionId` down (never at shutdown).
+    void sessionClosing(const QString &sessionId);
+    // restartSession replaced `oldSessionId` (gone) by `newSessionId`.
+    void sessionReplaced(const QString &oldSessionId, const QString &newSessionId);
+    // Switch agent moved `sessionId` to a new connection.
+    void sessionConnectionReplaced(const QString &sessionId);
+
 private slots:
     void onIdleReaperTick();
     void onDockDestroyed(QObject *obj);
@@ -208,7 +244,10 @@ private:
     void wireConnectionToModel(AcpConnection *conn, AcpSessionModel *model);
     void teardownSession(Session &session);
     void finishHeadlessSession(const QString &sessionId, bool ok);
-    AcpConnection *newConnection(const AcpAgentDefinition &agent, remote::ExecutionContext *remoteContext);
+    AcpConnection *newConnection(const AcpAgentDefinition &agent, remote::ExecutionContext *remoteContext,
+                                 const AcpSessionModel *model);
+    void configureMcpServers(AcpConnection *conn, bool questionForms, bool remote,
+                             const AcpSessionModel *model) const;
     AiAgentDock *newDock(const QString &sessionId, const QString &agentName, const QString &projectId,
                          const QString &sshProfileId, AcpSessionModel *model, AcpConnection *conn);
 
@@ -240,6 +279,8 @@ private:
     AcpAgentRegistry *m_registry = nullptr;
     ApplicationSettings *m_settings = nullptr;
     AcpProtocol::ScheduledJobTracker::NextFireFn m_scheduledNextFire;
+    McpServersHook m_mcpServersHook;
+    BeforeCloseHook m_beforeCloseHook;
     AcpHistoryStore *m_historyStore = nullptr;
     QThread *m_historyThread = nullptr;
     QTimer *m_idleReaperTimer = nullptr;

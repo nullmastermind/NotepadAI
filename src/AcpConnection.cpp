@@ -21,6 +21,7 @@
 #include "AcpAgentBrand.h"
 #include "AcpCatchUp.h"
 
+#include "AcpTeamWire.h"
 #include "GrillMeForm.h"
 
 #include "IAcpProcessChannel.h"
@@ -954,6 +955,8 @@ void AcpConnection::stopSessionBusyRetry()
 void AcpConnection::cancelPrompt()
 {
     const bool hadBusyRetry = m_busyRetryPending;
+    if (m_promptInFlight)
+        m_turnCancelled = true;
     stopSessionBusyRetry();
     // A cancelled turn may never close its tool calls. Drop them so a wake-up
     // turn (no session/prompt to answer) can still end.
@@ -1719,11 +1722,14 @@ void AcpConnection::handleRequestPermission(const QJsonValue &id,
     req.requestId = requestKey;
 
     const QString policy = m_autoApproveProvider ? m_autoApproveProvider() : QStringLiteral("manual");
-    // grill_me ask only shows a form; asking permission first is pure friction.
-    const bool grillMe = GrillMeForm::isGrillMeToolCall(
-        toolCall.value(QStringLiteral("name")).toString(), toolCall.value(QStringLiteral("title")).toString(),
-        toolCall.value(QStringLiteral("rawInput")).toObject());
-    if (policy == QLatin1String("allowAll") || grillMe) {
+    // grill_me ask only shows a form and a team message only queues a prompt
+    // (ADR 0008); asking permission first is pure friction.
+    const QString toolName = toolCall.value(QStringLiteral("name")).toString();
+    const QString toolTitle = toolCall.value(QStringLiteral("title")).toString();
+    const QJsonObject toolInput = toolCall.value(QStringLiteral("rawInput")).toObject();
+    const bool ownTool = GrillMeForm::isGrillMeToolCall(toolName, toolTitle, toolInput)
+        || AcpTeamWire::isSendMessageCall(toolName, toolTitle, toolInput);
+    if (policy == QLatin1String("allowAll") || ownTool) {
         const auto picked = AcpProtocol::pickAutoApproveOptionId(req.options);
         if (picked.has_value()) {
             sendResponse(id, AcpProtocol::permissionResponseToJson(QStringLiteral("selected"),
@@ -1827,6 +1833,7 @@ void AcpConnection::handleProcessFinished(int exitCode, QProcess::ExitStatus sta
     if (m_scheduledJobs.clear())
         emit scheduledJobsChanged();
     rearmScheduledJobExpiry();
+    m_processFinished = true;
     // If the process died mid-turn, close the turn so the UI re-enables Send.
     endPrompt();
     // Surface the exit so the dock can switch into the "Agent exited" state.
@@ -1854,6 +1861,8 @@ void AcpConnection::beginPrompt()
     m_promptInFlight = true;
     m_promptProducedOutput = false;
     m_turnEndConfirmed = false;
+    m_turnCancelled = false;
+    m_processFinished = false;
     // A turn is running: its own promptEnded settles supervisors from here.
     m_bgIdleTimer->stop();
     emit promptStarted();
@@ -1982,10 +1991,23 @@ void AcpConnection::rearmScheduledJobExpiry()
     m_scheduledExpiryTimer->start(static_cast<int>(std::min<qint64>(delay, (std::numeric_limits<int>::max)())));
 }
 
-bool AcpConnection::hasPendingBackgroundWork() const
+bool AcpConnection::hasOwnBackgroundWork() const
 {
     return !m_liveAsyncTasks.isEmpty() || watchesLeftRunning() || m_wakeReplyDue
         || (m_bgIdleTimer && m_bgIdleTimer->isActive());
+}
+
+bool AcpConnection::hasPendingBackgroundWork() const
+{
+    return hasOwnBackgroundWork() || (m_externalWorkProbe && m_externalWorkProbe());
+}
+
+void AcpConnection::notifyExternalWorkChanged()
+{
+    emit externalWorkChanged();
+    // The external work just ended: supervisors waiting on backgroundIdle go on.
+    if (!m_promptInFlight && !hasPendingBackgroundWork() && m_bgIdleTimer)
+        m_bgIdleTimer->start(0);
 }
 
 bool AcpConnection::agentWorkPending() const

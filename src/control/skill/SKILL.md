@@ -35,7 +35,7 @@ api -G --data-urlencode "tab=3" "$NOTEPADAI_URL/commands/editor.read"   # read c
 - Never write the token into a file, a commit or this skill.
 - `GET /skill/version` returns `skillVersion`. Fetch `/skill` again when it is higher than the one below.
 
-Skill version: 5 (API version 2).
+Skill version: 8 (API version 2).
 
 ## Endpoints
 
@@ -82,6 +82,7 @@ api -d '{"command":"terminal.state","args":{"tab":7},"until":{"taskState":["succ
 
 - `chat.turnStarted`, `chat.turnEnded`, `chat.waitingForUser` (`session`)
 - `terminal.taskExited`, `terminal.exited` (`tab`, `exitCode`)
+- `team.message`: a team run's message, auto reply or NotepadAI note (`run`, `serial`, `from`, `to`, `body`, `autoReply`, `notice`)
 - `action`: each command an external agent ran (`op`, `label`, `ok`, `args`)
 
 ## Recipes
@@ -162,6 +163,16 @@ Files between places:
 - SSH: `ssh.profiles`, `ssh.addProfile {"host","username","auth","secret"}` (the secret goes to the keychain, never back to you), `ssh.connect {"profile"}`. A host key never seen before refuses with `needs: "trustHostKey"` and its `fingerprint`: show it to the user, and only when they confirm it pass `trustHostKey: "<fingerprint>"`. Then `workspace.open {"path":"ssh://<profile>/<dir>"}`, `ssh.listDir`, `workspace.upload` / `workspace.download`. `ssh.debugLog` when a connection fails.
 
 AI agent setup: `ai.addAgent {"name","command","args","env"}` / `ai.updateAgent` / `ai.cloneAgent` / `ai.removeAgent` / `ai.moveAgent` / `ai.setDefaultAgent` edit the agent list (env values are never shown back, only `hasEnv`). In a session: `ai.draft` puts text in the composer without sending (`@path` mentions a file), `ai.send {"images":[...]}` attaches images, `ai.queue` / `ai.unqueue` show and remove queued prompts, `ai.retry` restarts an agent that exited, `ai.debugLog` reads the agent's protocol log. Goal settings: `goal.setOptions`, templates `goal.template` / `saveTemplate`, criteria presets `goal.presets` / `savePreset`.
+
+Run a team (an orchestrator session and member sessions that message each other):
+```sh
+run ai.teams                                          # teams, whether each can start
+run ai.addTeam '{"name":"Web","orchestratorAgent":"<id>","members":[{"name":"backend","agent":"<id>","job":"API and database"},{"name":"tester","agent":"<id>","job":"writes and runs tests"}]}'
+run ai.startTeam '{"team":"Web","prompt":"Add CSV export"}'   # {"run": ..., "orchestratorSession": ...}
+api -d '{"command":"ai.state","args":{"session":"<orchestratorSession>"},"until":{"settled":true},"timeout":600}' "$NOTEPADAI_URL/wait"
+run ai.teamMessages '{"run":"<run>","since":0}'          # who told whom what; pass the last `serial` next time
+```
+The user talks to the orchestrator; members open on their first message and work in the same folder. The orchestrator's `working` stays true while any member works or a message waits. `ai.teamRun` shows each participant's session; answer a member's permission with `ai.permission` on its session. Closing the orchestrator ends the run: `ai.close` refuses with `needs: "members"` until you pass `close` or `keep`.
 
 Another app's window in a tab (Windows): `embed.list`, then `embed.window {"handle"}`; `tabs.close` gives it back.
 

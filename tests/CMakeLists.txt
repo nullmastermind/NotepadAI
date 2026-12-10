@@ -2933,6 +2933,28 @@ target_sources(test_grill_me_mcp PRIVATE
 )
 add_test(NAME GrillMeMcp COMMAND test_grill_me_mcp)
 
+# --- Teams: definitions, saved list, `team` MCP server, team-message router ---
+qt_add_executable(test_acp_team test_acp_team.cpp)
+target_include_directories(test_acp_team PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_acp_team PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
+target_sources(test_acp_team PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/AcpTeam.cpp
+    ${CMAKE_SOURCE_DIR}/src/AcpTeam.h
+    ${CMAKE_SOURCE_DIR}/src/AcpTeamRegistry.cpp
+    ${CMAKE_SOURCE_DIR}/src/AcpTeamRegistry.h
+    ${CMAKE_SOURCE_DIR}/src/AcpTeamRouter.cpp
+    ${CMAKE_SOURCE_DIR}/src/AcpTeamRouter.h
+    ${CMAKE_SOURCE_DIR}/src/AcpTeamWire.h
+    ${CMAKE_SOURCE_DIR}/src/ApplicationSettings.cpp
+    ${CMAKE_SOURCE_DIR}/src/ApplicationSettings.h
+    ${CMAKE_SOURCE_DIR}/src/McpStdio.cpp
+    ${CMAKE_SOURCE_DIR}/src/McpStdio.h
+    ${CMAKE_SOURCE_DIR}/src/TeamMcp.cpp
+    ${CMAKE_SOURCE_DIR}/src/TeamMcp.h
+)
+add_test(NAME AcpTeam COMMAND test_acp_team)
+set_tests_properties(AcpTeam PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 # --- AcpConnection: no form elicitation, grill_me auto-allow ---
 qt_add_executable(test_acp_grill_me_permission test_acp_grill_me_permission.cpp)
 target_include_directories(test_acp_grill_me_permission PRIVATE ${CMAKE_SOURCE_DIR}/src)

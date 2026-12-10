@@ -53,6 +53,7 @@ void Registrar::registerAll()
     pm2();
     git();
     ai();
+    aiTeams();
     goal();
     schedule();
     transfer();

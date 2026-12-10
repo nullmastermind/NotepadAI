@@ -17,6 +17,7 @@
  */
 
 #include "AcpAgentSettingsDialog.h"
+#include "AcpTeamSettingsPage.h"
 #include "ui_AcpAgentSettingsDialog.h"
 
 #include <QApplication>
@@ -545,6 +546,15 @@ AcpAgentSettingsDialog::AcpAgentSettingsDialog(AcpAgentRegistry *registry,
 AcpAgentSettingsDialog::~AcpAgentSettingsDialog()
 {
     delete ui;
+}
+
+void AcpAgentSettingsDialog::addTeamsPage(AcpTeamRegistry *teams)
+{
+    if (!teams || findChild<AcpTeamSettingsPage *>())
+        return;
+    auto *page = new AcpTeamSettingsPage(teams, m_registry, ui->tabWidget);
+    page->setObjectName(QStringLiteral("teamsTab"));
+    ui->tabWidget->insertTab(1, page, tr("Teams"));
 }
 
 void AcpAgentSettingsDialog::changeEvent(QEvent *event)

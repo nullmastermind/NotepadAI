@@ -174,7 +174,20 @@ public:
     // agy's backgrounded commands count too while a catch-up watches them, and
     // after the last one ends until agy's wake-up reply arrives.
     // Supervisors (goal judge, auto-compact) must not act before it settles.
+    // Includes the external work probe (a team run's members, ADR 0008).
     bool hasPendingBackgroundWork() const;
+    // The agent's own background work only (no external probe).
+    bool hasOwnBackgroundWork() const;
+    // Work outside this agent that its supervisors must wait for, e.g. the
+    // members of the team run an orchestrator leads. Call
+    // notifyExternalWorkChanged when its answer may have changed.
+    void setExternalWorkProbe(std::function<bool()> probe) { m_externalWorkProbe = std::move(probe); }
+    void notifyExternalWorkChanged();
+    // The current (or last) turn was cancelled by cancelPrompt.
+    bool turnCancelled() const { return m_turnCancelled; }
+    // The agent process ended; promptEnded for a turn it cut short fires
+    // before agentExited, so a promptEnded handler asks this.
+    bool processFinished() const { return m_processFinished; }
     // Prompts sent before session/new returned; they go out once it does.
     int pendingPromptCount() const { return int(m_pendingPrompts.size()); }
     // Background work that will wake the agent again: tasks (and the grace
@@ -249,6 +262,8 @@ signals:
     // grace window. If a wake-up turn did start, its promptEnded is the settle
     // signal instead and this stays silent.
     void backgroundIdle();
+    // notifyExternalWorkChanged was called (the probe may answer differently).
+    void externalWorkChanged();
     // Live ScheduleWakeup / CronCreate jobs changed (display only: the agent
     // offers no host-side way to cancel them). Emitted only on a real change.
     void scheduledJobsChanged();
@@ -490,6 +505,9 @@ private:
     static constexpr int kBackgroundWakeGraceMs = 8000;
     int m_bgWakeGraceMs = kBackgroundWakeGraceMs;
     std::function<QString()> m_autoApproveProvider;
+    std::function<bool()> m_externalWorkProbe;
+    bool m_turnCancelled = false;
+    bool m_processFinished = false;
 
     QHash<QString, TerminalState> m_terminals;
     int m_nextTerminalSeq = 1;

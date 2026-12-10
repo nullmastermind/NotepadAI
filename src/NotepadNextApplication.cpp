@@ -28,6 +28,7 @@
 #include "TranslationManager.h"
 #include "ApplicationSettings.h"
 #include "AcpAgentManager.h"
+#include "AcpTeamManager.h"
 #include "CronExpression.h"
 #include "AcpAgentDefinition.h"
 #include "IAcpProcessChannel.h"
@@ -243,6 +244,8 @@ bool NotepadNextApplication::init()
             const QDateTime next = expr->nextFireTime(QDateTime::fromMSecsSinceEpoch(fromMs));
             return next.isValid() ? next.toMSecsSinceEpoch() : 0;
         });
+        // Team runs bind sessions as they open or are restored: before both.
+        aiTeamManager_ = new AcpTeamManager(aiAgentManager_, settings, this);
         credentialStore_ = new ai::CredentialStore(this);
         commitMessageGenerator_ = new ai::CommitMessageGenerator(settings, credentialStore_, this);
         sshProfileRegistry_ = new remote::SshProfileRegistry(settings, this);

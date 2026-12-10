@@ -49,6 +49,7 @@ private slots:
     void subagentChildrenSurviveRoundTrip();
     void restoreFieldsSurviveRoundTrip();
     void prewalkModelSurvivesRoundTrip();
+    void teamInfoSurvivesRoundTrip();
     void historyKeepsSessionSelectionWhilePrewalkSwitched();
     void terminalPlaceholderStrippedOnReceive();
     void terminalOutputDeltasAccumulate();
@@ -476,6 +477,33 @@ void TestAcpSessionModel::prewalkModelSurvivesRoundTrip()
     off.setPrewalkModel(QString());
     auto offBack = reload(off, tmp.path(), QStringLiteral("p6"));
     QCOMPARE(offBack->prewalkModel(), std::optional<QString>(QString()));
+}
+
+// A team run's session rejoins its run after a restart: run, participant,
+// team snapshot and whether the briefing went out come back.
+void TestAcpSessionModel::teamInfoSurvivesRoundTrip()
+{
+    QTemporaryDir tmp;
+    AcpSessionModel plain(QStringLiteral("t1"), QStringLiteral("proj"), tmp.path());
+    plain.appendUserMessage(QStringLiteral("hi"), {});
+    QVERIFY(!plain.toHistoryJson().contains(QStringLiteral("team")));
+
+    AcpSessionModel member(QStringLiteral("t2"), QStringLiteral("proj"), tmp.path());
+    member.appendUserMessage(QStringLiteral("hi"), {});
+    const QJsonObject team{{QStringLiteral("name"), QStringLiteral("Web")}};
+    member.setTeamInfo({QStringLiteral("run-9"), QStringLiteral("backend"), team, false});
+    member.setTeamBriefed();
+    auto back = reload(member, tmp.path(), QStringLiteral("t3"));
+    QVERIFY(back);
+    QCOMPARE(back->teamInfo().runId, QStringLiteral("run-9"));
+    QCOMPARE(back->teamInfo().participant, QStringLiteral("backend"));
+    QCOMPARE(back->teamInfo().team, team);
+    QVERIFY(back->teamInfo().briefed);
+
+    // Detached (its orchestrator closed, members kept): an ordinary session.
+    member.setTeamInfo({});
+    auto detached = reload(member, tmp.path(), QStringLiteral("t4"));
+    QVERIFY(detached->teamInfo().isEmpty());
 }
 
 // Closing while Prewalk runs the prewalk model must not make it the session's

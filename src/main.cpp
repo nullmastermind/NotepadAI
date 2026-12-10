@@ -32,6 +32,7 @@
 #include <sentry.h>
 
 #include "GrillMeMcp.h"
+#include "TeamMcp.h"
 #include "CrashHandler.h"
 #include "DataPaths.h"
 #include "GoalVerdictMcp.h"
@@ -55,6 +56,10 @@ try
             return GoalVerdictMcp::run();
         if (std::strcmp(argv[i], GrillMeMcp::kCliFlag) == 0)
             return GrillMeMcp::run();
+        if (std::strcmp(argv[i], TeamMcp::kCliFlag) == 0) {
+            return TeamMcp::run(TeamMcp::configFromArgs(i + 1 < argc ? argv[i + 1] : "",
+                                                        i + 2 < argc ? argv[i + 2] : ""));
+        }
         const char *prefix = "--__trigger-crash=";
         if (std::strncmp(argv[i], prefix, std::strlen(prefix)) == 0) {
             CrashHandler::triggerCrashForTest(argv[i] + std::strlen(prefix));

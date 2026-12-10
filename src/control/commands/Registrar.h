@@ -27,6 +27,8 @@ class NotepadNextApplication;
 class Pm2ProcessesDialog;
 namespace ads { class CDockWidget; }
 
+namespace remote { class ExecutionContext; }
+
 namespace control {
 class ControlApi;
 }
@@ -60,6 +62,7 @@ struct Registrar
     void pm2();        // pm2.*
     void git();        // git.*
     void ai();         // ai.*
+    void aiTeams();    // ai.*Team*: team definitions and team runs
     void goal();       // goal.*
     void schedule();   // schedule.*
     void transfer();   // ssh.* profiles and connection, uploads/downloads, zip, croc
@@ -103,6 +106,12 @@ struct Registrar
     // The common `tab` argument (an editor's, a terminal's, any tab's).
     static Arg tabArg(const QString &what);
     static Arg workspaceArgSpec();
+    // The folder an AI session opens in: `cwd` (relative to the workspace) or
+    // the `workspace` (default: the active one); `context` is its SSH host.
+    // Empty after failing the command.
+    static QString aiCwdArg(const CommandContext &ctx, MainWindow *w, remote::ExecutionContext **context);
+    // ai.sessions' entry for one session.
+    static QJsonObject aiSessionJson(MainWindow *w, const QString &sessionId);
 
     MainWindow *w;
     ControlApi *api;

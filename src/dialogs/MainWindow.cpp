@@ -135,6 +135,8 @@
 #include "AcpAgentRegistry.h"
 #include "AcpAgentPicker.h"
 #include "AcpAgentManager.h"
+#include "AcpTeamManager.h"
+#include "AcpTeamRegistry.h"
 #include "AiAgentDock.h"
 #include "ScheduledTaskDialog.h"
 #include "ScheduledTaskRegistry.h"
@@ -180,6 +182,7 @@
 #include "CrashHandler.h"
 #include "ProfileScope.h"
 #include "control/ControlApi.h"
+#include "control/ControlCommands.h"
 #include "control/ControlApiDialog.h"
 #include "control/ControlAudit.h"
 #include "control/commands/Registrar.h"
@@ -1424,6 +1427,8 @@ MainWindow::MainWindow(NotepadNextApplication *app) :
                 ? app->getAiAgentManager()->registry()
                 : new AcpAgentRegistry(app->getSettings(), this);
             dlg = new AcpAgentSettingsDialog(registry, app->getSettings(), this);
+            if (AcpTeamManager *teams = app->getAiTeamManager())
+                dlg->addTeamsPage(teams->registry());
             dlg->setAttribute(Qt::WA_DeleteOnClose);
         }
 
@@ -1630,6 +1635,9 @@ MainWindow::MainWindow(NotepadNextApplication *app) :
     // swarm of turn ends still costs at most one request per minute per account.
     if (AcpAgentManager *agentManager = app->getAiAgentManager())
         connect(agentManager, &AcpAgentManager::agentTurnEnded, usageAccounts, [usageAccounts] { usageAccounts->refresh(); });
+    // A team member that opened in a new project panel.
+    if (AcpTeamManager *teams = app->getAiTeamManager())
+        connect(teams, &AcpTeamManager::dockOpened, this, [this](AiAgentDock *dock) { attachAiAgentDock(dock, false); });
     connect(tabsQuickActionsBar, &TabsQuickActionsBar::createNewTabClicked, this, [this]() { newFile(true); });
     connect(tabsQuickActionsBar, &TabsQuickActionsBar::closeCurrentTabClicked, this, &MainWindow::closeCurrentFile);
     connect(tabsQuickActionsBar, &TabsQuickActionsBar::tabsMenuAboutToShow, this, [this](QMenu *editorsMenu) {
@@ -2146,6 +2154,7 @@ MainWindow::MainWindow(NotepadNextApplication *app) :
 
         rebuildSubmenu(ui->menuOpenAiAgentInWorkspace, workspaceOk, /*isWorkspaceVariant=*/true);
         rebuildSubmenu(ui->menuOpenAiAgentInFolder, folderOk, /*isWorkspaceVariant=*/false);
+        fillStartTeamMenu(workspaceOk);
     });
 
     // New AI Tab (Ctrl+Shift+I) — opens a tab with the agent the user last used
@@ -5906,6 +5915,58 @@ void MainWindow::openAiAgentAt(const QString &agentId, const QString &cwd, remot
         return;
     if (AiAgentDock *dock = manager->openAgent(agentId, cwd, /*recordAsLastUsed=*/true, ctx))
         attachAiAgentDock(dock);
+}
+
+void MainWindow::fillStartTeamMenu(bool workspaceOk)
+{
+    QMenu *menu = ui->menuStartTeam;
+    menu->clear();
+    menu->setToolTipsVisible(true);
+    AcpTeamManager *teams = app ? app->getAiTeamManager() : nullptr;
+    const QVector<AcpTeam::Definition> list = teams ? teams->registry()->teams() : QVector<AcpTeam::Definition>();
+    for (const AcpTeam::Definition &team : list) {
+        QAction *action = menu->addAction(team.name);
+        const QString blocker = teams->startBlocker(team.id);
+        action->setEnabled(workspaceOk && blocker.isEmpty());
+        if (!blocker.isEmpty())
+            action->setToolTip(blocker);
+        else if (!workspaceOk)
+            action->setToolTip(tr("Open a workspace first."));
+        // Its command takes the workspace and first prompt as arguments.
+        control::setCommandFor(action, QStringLiteral("ai.startTeam"));
+        const QString id = team.id;
+        connect(action, &QAction::triggered, this, [this, id]() { startTeamInWorkspace(id); });
+    }
+    if (!list.isEmpty())
+        menu->addSeparator();
+    QAction *manage = menu->addAction(tr("Manage Teams…"));
+    control::setCommandFor(manage, QStringLiteral("ai.teams"));
+    connect(manage, &QAction::triggered, this, [this]() {
+        ui->actionAiAgents->trigger();
+        if (auto *dlg = findChild<AcpAgentSettingsDialog *>(QString(), Qt::FindDirectChildrenOnly)) {
+            if (auto *tabs = dlg->findChild<QTabWidget *>(QStringLiteral("tabWidget"))) {
+                if (QWidget *page = tabs->findChild<QWidget *>(QStringLiteral("teamsTab")))
+                    tabs->setCurrentWidget(page);
+            }
+        }
+    });
+    menu->setEnabled(teams != nullptr);
+}
+
+void MainWindow::startTeamInWorkspace(const QString &teamId)
+{
+    AcpTeamManager *teams = app ? app->getAiTeamManager() : nullptr;
+    if (!teams)
+        return;
+    remote::ExecutionContext *ctx = activeExecutionContext();
+    const QString cwd = TerminalCwdResolver::resolveWorkspaceForContext(ctx, currentWorkspaceRoot());
+    if (cwd.isEmpty())
+        return;
+    const AcpTeamManager::StartResult result = teams->startTeam(teamId, cwd, ctx, QString());
+    if (result.dock)
+        attachAiAgentDock(result.dock);
+    if (result.runId.isEmpty())
+        QMessageBox::warning(this, tr("Start Team"), result.error);
 }
 
 bool MainWindow::revealInWorkspace(const QString &path)

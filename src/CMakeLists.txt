@@ -43,6 +43,12 @@ qt_add_executable(NotepadAI
 	McpStdio.h
 	GrillMeForm.h
 	GrillMeMcp.h
+	AcpTeam.h
+	AcpTeamManager.h
+	AcpTeamRegistry.h
+	AcpTeamRouter.h
+	AcpTeamWire.h
+	TeamMcp.h
 	PiAcpJudgeConfig.h
 	BrowserProxyArgs.h
 	QuickBrowseUrl.h
@@ -175,6 +181,11 @@ qt_add_executable(NotepadAI
 	McpStdio.cpp
 	GrillMeForm.cpp
 	GrillMeMcp.cpp
+	AcpTeam.cpp
+	AcpTeamManager.cpp
+	AcpTeamRegistry.cpp
+	AcpTeamRouter.cpp
+	TeamMcp.cpp
 	PiAcpJudgeConfig.cpp
 	BrowserProxyArgs.cpp
 	QuickBrowseUrl.cpp
@@ -288,6 +299,8 @@ qt_add_executable(NotepadAI
 	decorators/URLFinder.h
 	dialogs/AcpAgentSettingsDialog.cpp
 	dialogs/AcpAgentSettingsDialog.h
+	dialogs/AcpTeamSettingsPage.cpp
+	dialogs/AcpTeamSettingsPage.h
 	dialogs/AcpAgentSettingsDialog.ui
 	dialogs/GoalDraftDialog.cpp
 	dialogs/GoalDraftDialog.h
@@ -632,6 +645,7 @@ qt_add_executable(NotepadAI
 	control/commands/Pm2Commands.cpp
 	control/commands/GitCommands.cpp
 	control/commands/AiCommands.cpp
+	control/commands/AiTeamCommands.cpp
 	control/commands/TransferCommands.cpp
 	control/commands/CsvCommands.cpp
 	control/control.qrc
