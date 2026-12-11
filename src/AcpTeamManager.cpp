@@ -16,6 +16,7 @@
 #include "AcpSessionModel.h"
 #include "AcpTeamRegistry.h"
 #include "AcpTeamWire.h"
+#include "GoalAgent.h"
 #include "ComposerMention.h"
 #include "TeamMcp.h"
 #include "control/ControlEvents.h"
@@ -27,6 +28,7 @@
 #include <QLoggingCategory>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QTimer>
 #include <QUuid>
 
 #include <utility>
@@ -83,6 +85,14 @@ AcpTeamManager::AcpTeamManager(AcpAgentManager *agents, ApplicationSettings *set
     agents->setBeforeCloseHook([this](const QString &sessionId, QWidget *parentWidget) {
         return beforeClose(sessionId, parentWidget);
     });
+    agents->setTeamNewChatHook([this](const QString &sessionId) {
+        const Binding b = m_bindings.value(sessionId);
+        return newChat(b.runId, b.participant).error;
+    });
+    agents->setTeamRestartHooks({[this](const QString &sessionId) { return runningMembers(sessionId); },
+                                 [this](const QString &sessionId, bool resetMembers) {
+                                     return startOver(sessionId, resetMembers);
+                                 }});
     connect(agents, &AcpAgentManager::sessionAttached, this, &AcpTeamManager::onSessionAttached);
     connect(agents, &AcpAgentManager::sessionClosing, this, &AcpTeamManager::onSessionClosing);
     connect(agents, &AcpAgentManager::sessionReplaced, this, &AcpTeamManager::onSessionReplaced);
@@ -97,6 +107,8 @@ AcpTeamManager::~AcpTeamManager()
     if (m_agents) {
         m_agents->setMcpServersHook({});
         m_agents->setBeforeCloseHook({});
+        m_agents->setTeamNewChatHook({});
+        m_agents->setTeamRestartHooks({});
     }
 }
 
@@ -291,12 +303,15 @@ void AcpTeamManager::bind(Run &run, const QString &participant, const QString &s
     run.sessionOf.insert(participant, sessionId);
     run.started.insert(participant);
     m_bindings.insert(sessionId, {run.id, participant});
-    // Calls already in the transcript (a restored session) were routed before.
+    // Calls already finished in the transcript (a restored session) were
+    // routed before. All of them, not only the ones recognised as
+    // send_message: history slims rawInput (agy's call_mcp_tool loses the
+    // server and tool names), and a catch-up replay re-sends them completed.
     QSet<QString> &seen = m_routedCalls[sessionId];
     if (const AcpSessionModel *model = m_agents->modelFor(sessionId)) {
         const auto &calls = model->toolCalls();
         for (auto it = calls.cbegin(); it != calls.cend(); ++it) {
-            if (AcpTeamWire::isSendMessageCall(it->name, it->title, it->rawInput))
+            if (it->status == QLatin1String("completed") || it->status == QLatin1String("failed"))
                 seen.insert(it.key());
         }
     }
@@ -337,6 +352,9 @@ void AcpTeamManager::wire(const QString &sessionId)
                      withRun([this, conn](Run &run, const QString &participant) {
                          if (run.endWaitsForWork.contains(participant) && !conn->hasOwnBackgroundWork())
                              finishTurn(run, participant);
+                         else if (run.router.resetDue(participant))
+                             scheduleReset(run.id, participant); // a user turn's work ended
+                         refreshExternalWork(run);
                      }));
     wires << connect(conn, &AcpConnection::agentExited, this, [this, sessionId]() { onAgentExited(sessionId); });
     wires << connect(conn, &AcpConnection::resumeFailed, this,
@@ -344,6 +362,8 @@ void AcpTeamManager::wire(const QString &sessionId)
                          run.turnError.insert(participant, reason);
                          if (run.router.inTurn(participant))
                              finishTurn(run, participant);
+                         else if (run.router.resetDue(participant))
+                             scheduleReset(run.id, participant); // the parked prompt came back
                      }));
     wires << connect(conn, &AcpConnection::permissionRequested, this,
                      [this, sessionId](const AcpProtocol::AcpPermissionRequest &req) {
@@ -371,6 +391,11 @@ void AcpTeamManager::wire(const QString &sessionId)
         // An exited agent would lose the prompt; deliver() restarts it first.
         if (AiAgentDock *d = guard->m_agents ? guard->m_agents->dockOf(sessionId) : nullptr;
             d && d->hasAgentExited(sessionId)) {
+            return std::nullopt;
+        }
+        // New chat first: the waiting messages go to the new session.
+        if (run->router.resetDue(participant)) {
+            guard->scheduleReset(runId, participant);
             return std::nullopt;
         }
         std::optional<AcpTeamRouter::Delivery> delivery = run->router.takeDelivery(participant);
@@ -435,7 +460,7 @@ void AcpTeamManager::onSessionClosing(const QString &sessionId)
         return;
     if (run->sessionOf.value(b.participant) == sessionId)
         run->sessionOf.remove(b.participant);
-    run->endWaitsForWork.remove(b.participant);
+    forgetSession(*run, b.participant);
     unbind(sessionId);
     apply(*run, run->router.sessionGone(b.participant, nowMs()));
 }
@@ -452,14 +477,30 @@ void AcpTeamManager::onSessionReplaced(const QString &oldSessionId, const QStrin
         return;
     if (run->sessionOf.value(b.participant) == oldSessionId)
         run->sessionOf.remove(b.participant);
-    run->endWaitsForWork.remove(b.participant);
+    // A restart is a new chat already: a reset still due would end the new one.
+    forgetSession(*run, b.participant);
     apply(*run, run->router.sessionGone(b.participant, nowMs()));
+}
+
+void AcpTeamManager::forgetSession(Run &run, const QString &participant)
+{
+    run.endWaitsForWork.remove(participant);
+    run.turnError.remove(participant);
+    run.router.takeReset(participant);
+    run.userResets.remove(participant);
 }
 
 void AcpTeamManager::onConnectionReplaced(const QString &sessionId)
 {
-    if (m_bindings.contains(sessionId))
-        wire(sessionId);
+    if (!m_bindings.contains(sessionId))
+        return;
+    wire(sessionId);
+    // Messages or a reset that came during the switch were waiting on it.
+    const Binding b = m_bindings.value(sessionId);
+    if (Run *run = runOf(b.runId);
+        run && (run->router.hasDeliverable(b.participant) || run->router.resetDue(b.participant))) {
+        deliver(*run, b.participant);
+    }
 }
 
 void AcpTeamManager::endRun(const QString &runId, bool closeMembers)
@@ -517,8 +558,9 @@ void AcpTeamManager::onToolCall(const QString &sessionId, const QString &toolCal
         return;
     seen.insert(toolCallId);
     const QJsonObject args = AcpTeamWire::arguments(it->rawInput, it->rawOutput);
-    const AcpTeamRouter::Outcome outcome =
-        run->router.send(b.participant, AcpTeamWire::recipient(args), AcpTeamWire::body(args), nowMs());
+    const AcpTeamRouter::Outcome outcome = run->router.send(b.participant, AcpTeamWire::recipient(args),
+                                                            AcpTeamWire::body(args), nowMs(),
+                                                            AcpTeamWire::fresh(args));
     if (!outcome.error.isEmpty()) {
         qCInfo(lcAcpTeam) << "not routed:" << b.participant << outcome.error;
         return;
@@ -545,7 +587,17 @@ void AcpTeamManager::deliver(Run &run, const QString &participant)
 {
     const QString sessionId = run.sessionOf.value(participant);
     if (sessionId.isEmpty() || !m_agents->modelFor(sessionId)) {
-        spawn(run, participant);
+        // A member never opened (or closed) starts new anyway: `fresh` adds nothing.
+        const bool fresh = run.router.takeReset(participant);
+        run.userResets.remove(participant);
+        spawn(run, participant, !fresh);
+        return;
+    }
+    // A reset goes first, whatever holds the session's composer (an exited
+    // agent, a failed resume): tryReset decides when. Queued, so it never
+    // closes a session inside one of its own signals.
+    if (participant != kOrchestrator && run.router.resetDue(participant)) {
+        scheduleReset(run.id, participant);
         return;
     }
     AiAgentDock *dock = m_agents->dockOf(sessionId);
@@ -569,7 +621,7 @@ void AcpTeamManager::deliver(Run &run, const QString &participant)
         view->offerIdlePrompt();
 }
 
-void AcpTeamManager::spawn(Run &run, const QString &participant)
+void AcpTeamManager::spawn(Run &run, const QString &participant, bool noteSenders)
 {
     if (participant == kOrchestrator)
         return; // the run ends with its orchestrator
@@ -586,7 +638,7 @@ void AcpTeamManager::spawn(Run &run, const QString &participant)
         fail(QStringLiteral("Its agent no longer exists."));
         return;
     }
-    if (run.started.contains(participant)) {
+    if (noteSenders && run.started.contains(participant)) {
         const QStringList senders = run.router.pendingSenders(participant);
         for (const QString &sender : senders) {
             run.router.addNote(sender,
@@ -672,8 +724,259 @@ void AcpTeamManager::finishTurn(Run &run, const QString &participant)
     run.endWaitsForWork.remove(participant);
     run.turnError.remove(participant);
     apply(run, run.router.turnEnded(participant, end, reply, nowMs()));
-    if (m_runs.contains(run.id) && run.router.hasDeliverable(participant))
+    if (m_runs.contains(run.id) && (run.router.hasDeliverable(participant) || run.router.resetDue(participant)))
         deliver(run, participant);
+}
+
+AcpTeamManager::NewChatResult AcpTeamManager::newChat(const QString &runId, const QString &member)
+{
+    NewChatResult result;
+    Run *run = runOf(runId);
+    if (!run) {
+        result.status = 404;
+        result.error = QStringLiteral("no team run '%1'; ai.teamRuns lists them").arg(runId);
+        return result;
+    }
+    if (member == kOrchestrator) {
+        result.status = 400;
+        result.error = QStringLiteral("only members start a new chat; the orchestrator is the user's session");
+        return result;
+    }
+    if (!run->router.isParticipant(member)) {
+        result.status = 404;
+        result.error = QStringLiteral("no member '%1' in this run; ai.teamRun lists them").arg(member);
+        return result;
+    }
+    const QString sessionId = run->sessionOf.value(member);
+    if (sessionId.isEmpty() || !m_agents || !m_agents->modelFor(sessionId)) {
+        result.status = 409;
+        result.error = QStringLiteral("`%1` has no open session: its next message opens a new one").arg(member);
+        return result;
+    }
+    // Checked before anything closes: a member that cannot reopen keeps its chat.
+    if (const QString why = spawnBlocker(*run, member); !why.isEmpty()) {
+        result.status = 422;
+        result.error = QStringLiteral("`%1` cannot start a new chat: %2").arg(member, why);
+        return result;
+    }
+    const std::shared_ptr<Run> keep = m_runs.value(runId);
+    run->router.requestReset(member);
+    // The orchestrator is told once the reset happens (resetNow), not now.
+    run->userResets.insert(member);
+    if (tryReset(*run, member)) {
+        result.sessionId = run->sessionOf.value(member);
+    } else if (run->router.resetDue(member)) {
+        result.sessionId = sessionId;
+        result.waiting = true;
+    } else {
+        result.status = 422;
+        result.error = QStringLiteral("`%1`'s new session could not start").arg(member);
+    }
+    if (m_runs.contains(runId))
+        refreshExternalWork(*run);
+    return result;
+}
+
+void AcpTeamManager::scheduleReset(const QString &runId, const QString &participant)
+{
+    Run *run = runOf(runId);
+    if (!run || run->resetQueued.contains(participant))
+        return;
+    run->resetQueued.insert(participant);
+    QTimer::singleShot(0, this, [this, runId, participant]() {
+        const std::shared_ptr<Run> run = m_runs.value(runId);
+        if (!run)
+            return;
+        run->resetQueued.remove(participant);
+        tryReset(*run, participant);
+    });
+}
+
+QString AcpTeamManager::spawnBlocker(const Run &run, const QString &participant) const
+{
+    const QString agentId = AcpTeam::agentIdOf(run.router.team(), participant);
+    if (!m_agents || !m_agents->registry() || !m_agents->registry()->contains(agentId))
+        return QStringLiteral("its agent no longer exists");
+    if (!m_agents->connectionFor(run.sessionOf.value(kOrchestrator)))
+        return QStringLiteral("the orchestrator's session is not open");
+    return QString();
+}
+
+bool AcpTeamManager::memberBusy(const Run &run, const QString &participant, bool countWaiting) const
+{
+    if (run.router.inTurn(participant) || run.endWaitsForWork.contains(participant))
+        return true;
+    if (countWaiting && run.router.hasDeliverable(participant))
+        return true;
+    const QString sessionId = run.sessionOf.value(participant);
+    const AcpSessionModel *model = m_agents->modelFor(sessionId);
+    if (!model)
+        return false;
+    const AcpConnection *conn = m_agents->connectionFor(sessionId);
+    AiAgentDock *dock = m_agents->dockOf(sessionId);
+    if (!conn || conn->processFinished() || (dock && dock->hasAgentExited(sessionId)))
+        return false; // nothing runs in an exited session
+    if (model->isProcessing() || conn->hasOwnBackgroundWork())
+        return true;
+    // A prompt the user sent or queued that has not gone out, or a
+    // permission / form waiting on them, belongs to the old conversation.
+    if (const AcpSessionView *view = dock ? dock->viewFor(sessionId) : nullptr;
+        view && (view->hasUnsentPrompt() || view->queuedPromptCount() > 0 || view->isWaitingForUser())) {
+        return true;
+    }
+    if (countWaiting) {
+        const GoalAgent *goal = dock ? dock->goalFor(sessionId) : nullptr;
+        if (goal && goal->status() == GoalAgent::Active)
+            return true;
+    }
+    return false;
+}
+
+bool AcpTeamManager::tryReset(Run &run, const QString &participant)
+{
+    if (!run.router.resetDue(participant) || participant == kOrchestrator)
+        return false;
+    const QString oldId = run.sessionOf.value(participant);
+    if (oldId.isEmpty() || !m_agents->modelFor(oldId)) {
+        // Nothing to close (closed meanwhile): the next message opens a new
+        // session anyway, so the reset is spent.
+        run.router.takeReset(participant);
+        run.userResets.remove(participant);
+        if (run.router.hasDeliverable(participant))
+            spawn(run, participant, /*noteSenders=*/false);
+        if (m_runs.contains(run.id))
+            refreshExternalWork(run); // the due reset counted as work
+        return false;
+    }
+    if (const QString why = spawnBlocker(run, participant); !why.isEmpty()) {
+        // The member keeps its chat; its messages go to it as usual.
+        qCInfo(lcAcpTeam) << "run" << run.id << "cannot start" << participant << "over:" << why;
+        run.router.takeReset(participant);
+        run.userResets.remove(participant);
+        if (run.router.hasDeliverable(participant))
+            deliver(run, participant);
+        if (m_runs.contains(run.id))
+            refreshExternalWork(run); // the due reset counted as work
+        return false;
+    }
+    // Wait for the turn, the auto reply it owes, its background work and
+    // anything of the user's still on its way (re-driven by finishTurn, the
+    // idle supplier and backgroundIdle).
+    if (memberBusy(run, participant, /*countWaiting=*/false))
+        return false;
+    return resetNow(run, participant);
+}
+
+bool AcpTeamManager::resetNow(Run &run, const QString &participant)
+{
+    const QString oldId = run.sessionOf.value(participant);
+    if (oldId.isEmpty() || participant == kOrchestrator || !m_agents->modelFor(oldId)
+        || !spawnBlocker(run, participant).isEmpty()) {
+        return false;
+    }
+    AiAgentDock *dock = m_agents->dockOf(oldId);
+    const bool shown = dock && dock->showsSession(oldId);
+    run.router.takeReset(participant);
+    const bool byUser = run.userResets.remove(participant);
+    qCInfo(lcAcpTeam) << "run" << run.id << "starts" << participant << "in a new chat";
+    const std::shared_ptr<Run> keep = m_runs.value(run.id);
+    m_agents->closeSession(oldId); // history kept; onSessionClosing unbinds it
+    if (!m_runs.contains(run.id))
+        return false;
+    spawn(run, participant, /*noteSenders=*/false);
+    const QString newId = run.sessionOf.value(participant);
+    if (newId.isEmpty())
+        return false;
+    if (byUser) {
+        // The orchestrator learns it on its next delivery: the member forgot its work.
+        run.router.addNote(kOrchestrator,
+                           QStringLiteral("The user started `%1` over in a new chat: it no longer has its "
+                                          "earlier conversation.")
+                               .arg(participant),
+                           nowMs());
+        publish(run);
+    }
+    if (AiAgentDock *newDock = m_agents->dockOf(newId)) {
+        if (shown) {
+            // The member's tab was on screen: it shows the new session.
+            for (int i = 0; i < newDock->slotCount(); ++i) {
+                if (newDock->sessionIdAt(i) == newId) {
+                    newDock->switchTo(i);
+                    break;
+                }
+            }
+        } else {
+            newDock->clearActivity(newId); // an empty chat has nothing new to read
+        }
+    }
+    refreshExternalWork(run);
+    return true;
+}
+
+QStringList AcpTeamManager::runningMembers(const QString &orchestratorSession) const
+{
+    QStringList running;
+    const Binding b = m_bindings.value(orchestratorSession);
+    const Run *run = b.participant == kOrchestrator ? runOf(b.runId) : nullptr;
+    if (!run || !m_agents)
+        return running;
+    for (const QString &name : run->router.participants()) {
+        if (name == kOrchestrator || run->sessionOf.value(name).isEmpty())
+            continue;
+        // Members get no question forms; a pending permission keeps the turn processing.
+        if (memberBusy(*run, name, /*countWaiting=*/true))
+            running.append(name);
+    }
+    return running;
+}
+
+QStringList AcpTeamManager::startOver(const QString &orchestratorSession, bool resetMembers)
+{
+    QStringList reset;
+    const Binding b = m_bindings.value(orchestratorSession);
+    if (!resetMembers || b.participant != kOrchestrator || !m_agents)
+        return reset;
+    const std::shared_ptr<Run> run = m_runs.value(b.runId);
+    if (!run)
+        return reset;
+    // The router is clean before any turn is cancelled: a cancel's promptEnded
+    // then owes nobody an auto reply.
+    const int dropped = run->router.startOver(nowMs());
+    run->endWaitsForWork.clear();
+    run->turnError.clear();
+    run->resetQueued.clear();
+    run->userResets.clear();
+    // Members closed earlier open as new members, without "had been closed" notes.
+    for (auto it = run->started.begin(); it != run->started.end();) {
+        if (*it != kOrchestrator && run->sessionOf.value(*it).isEmpty())
+            it = run->started.erase(it);
+        else
+            ++it;
+    }
+    qCInfo(lcAcpTeam) << "run" << run->id << "starts over; dropped" << dropped << "messages";
+    // Sessions are closed right away, so nothing their old turns still send
+    // is ever routed (the calls arrive unbound).
+    const QStringList members = run->router.participants();
+    for (const QString &name : members) {
+        if (name == kOrchestrator || !m_runs.contains(run->id))
+            continue;
+        const QString sessionId = run->sessionOf.value(name);
+        if (sessionId.isEmpty() || !m_agents->modelFor(sessionId))
+            continue;
+        if (const QString why = spawnBlocker(*run, name); !why.isEmpty()) {
+            qCInfo(lcAcpTeam) << "run" << run->id << "keeps" << name << ":" << why;
+            continue; // checked before closing: it keeps its chat
+        }
+        if (AcpConnection *conn = m_agents->connectionFor(sessionId); conn && !conn->processFinished())
+            conn->cancelPrompt(); // pending permissions are answered cancelled
+        if (resetNow(*run, name))
+            reset.append(name);
+    }
+    if (m_runs.contains(run->id)) {
+        publish(*run);
+        refreshExternalWork(*run);
+    }
+    return reset;
 }
 
 void AcpTeamManager::onAgentExited(const QString &sessionId)
@@ -684,9 +987,12 @@ void AcpTeamManager::onAgentExited(const QString &sessionId)
         return;
     run->endWaitsForWork.remove(b.participant);
     apply(*run, run->router.sessionGone(b.participant, nowMs()));
-    // Messages already waiting start it again (deliver restarts an exited agent).
-    if (m_runs.contains(run->id) && run->router.hasDeliverable(b.participant))
+    // Messages already waiting start it again (deliver restarts an exited
+    // agent); a reset that waited on its turn opens the new session.
+    if (m_runs.contains(run->id)
+        && (run->router.hasDeliverable(b.participant) || run->router.resetDue(b.participant))) {
         deliver(*run, b.participant);
+    }
 }
 
 void AcpTeamManager::onPermissionRequested(const QString &sessionId, const QString &title)
@@ -731,8 +1037,14 @@ bool AcpTeamManager::membersWorking(const Run &run) const
             return true;
         if (participant == kOrchestrator)
             continue;
-        const AcpSessionModel *model = m_agents->modelFor(run.sessionOf.value(participant));
+        if (run.router.resetDue(participant))
+            return true; // the new session is still to open
+        const QString sessionId = run.sessionOf.value(participant);
+        const AcpSessionModel *model = m_agents->modelFor(sessionId);
         if (model && model->isProcessing())
+            return true;
+        const AcpConnection *conn = model ? m_agents->connectionFor(sessionId) : nullptr;
+        if (conn && !conn->processFinished() && conn->hasOwnBackgroundWork())
             return true;
     }
     return false;
@@ -788,5 +1100,7 @@ QJsonObject AcpTeamManager::messageJson(const AcpTeamRouter::Message &m, const Q
         o.insert(QStringLiteral("autoReply"), true);
     if (m.notice)
         o.insert(QStringLiteral("notice"), true);
+    if (m.fresh)
+        o.insert(QStringLiteral("fresh"), true);
     return o;
 }

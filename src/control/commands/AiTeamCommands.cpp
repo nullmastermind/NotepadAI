@@ -408,6 +408,64 @@ void Registrar::aiTeams()
             }
             ctx.ok({{QStringLiteral("messages"), list}, {QStringLiteral("last"), router->lastSerial()}});
         });
+
+    // What right-click > New Chat on a member's team tab does.
+    add(QStringLiteral("ai.teamNewChat"),
+        QStringLiteral("Start a team member over in a new chat: its session closes (kept in history) and a new one "
+                       "opens in the same team tab with a new briefing, without the earlier conversation. Happens "
+                       "at once when the member is idle, else when its current turn and that turn's background "
+                       "work end (`waiting` true). Messages waiting for it go to the new session"),
+        true,
+        {optional(QStringLiteral("run"), ArgType::String, QStringLiteral("run id from ai.teamRuns")),
+         optional(QStringLiteral("session"), ArgType::String,
+                  QStringLiteral("instead of `run`: any session of the run (e.g. the orchestrator's) from "
+                                 "ai.sessions")),
+         required(QStringLiteral("member"), ArgType::String,
+                  QStringLiteral("the member's name (ai.teamRun participants); never `orchestrator`"))},
+        [w = w, teamsOf](const CommandContext &ctx) {
+            AcpTeamManager *teams = teamsOf(ctx);
+            if (!teams)
+                return;
+            QString run = ctx.str(QStringLiteral("run"));
+            if (run.isEmpty()) {
+                const QString session = ctx.str(QStringLiteral("session"));
+                if (session.isEmpty()) {
+                    ctx.fail(400, QStringLiteral("give `run` or `session`"));
+                    return;
+                }
+                run = teams->runOfSession(session);
+                if (run.isEmpty()) {
+                    ctx.fail(404, QStringLiteral("session '%1' is in no team run; ai.teamRuns lists them")
+                                      .arg(session));
+                    return;
+                }
+            }
+            const QString member = ctx.str(QStringLiteral("member"));
+            const AcpTeamManager::NewChatResult r = teams->newChat(run, member);
+            if (!r.error.isEmpty()) {
+                ctx.fail(r.status, r.error);
+                return;
+            }
+            AcpAgentManager *agents = w->app->getAiAgentManager();
+            // The member's tab, current in its panel (the new session, or the old one while it waits).
+            if (AiAgentDock *dock = agents ? agents->dockOf(r.sessionId) : nullptr) {
+                w->attachAiAgentDock(dock, false);
+                for (int i = 0; i < dock->slotCount(); ++i) {
+                    // Also when it is current: a "not started" member page may be on screen.
+                    if (dock->sessionIdAt(i) == r.sessionId && !dock->showsSession(r.sessionId))
+                        dock->switchTo(i);
+                }
+                dock->setVisible(true);
+                dock->raise();
+                if (AcpSessionView *view = dock->viewFor(r.sessionId))
+                    ctx.reveal(view);
+            }
+            QJsonObject result = aiSessionJson(w, r.sessionId);
+            result.insert(QStringLiteral("run"), run);
+            result.insert(QStringLiteral("member"), member);
+            result.insert(QStringLiteral("waiting"), r.waiting);
+            ctx.ok(result);
+        });
 }
 
 } // namespace control::commands

@@ -256,9 +256,13 @@ signals:
     // Improve prompt ended: the improved text (now in the composer), or the error.
     void improveSettled(bool ok, const QString &textOrError);
     void retryRequested();
-    // Ctrl+N in the composer. The dock decides whether to confirm before
-    // forwarding to the manager.
+    // Ctrl+N in the composer (the user wants a new chat). The dock decides
+    // whether to confirm before forwarding to the manager; a team run's
+    // orchestrator starts its members over too.
     void restartSessionRequested();
+    // Restart on the "Can't continue this session" banner: no new chat
+    // intent, so a team orchestrator's members are left alone.
+    void restartAfterFailureRequested();
     void sendWithGoalRequested();
     void generatePromptWithGoalRequested();
     void goalStopRequested();

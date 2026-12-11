@@ -10,6 +10,7 @@
 
 #include "TeamMcp.h"
 
+#include "AcpTeam.h"
 #include "AcpTeamWire.h"
 #include "McpStdio.h"
 
@@ -44,6 +45,12 @@ QString errorFor(const TeamMcp::Config &config, const QJsonObject &args)
     }
     if (AcpTeamWire::body(args).trimmed().isEmpty())
         return QStringLiteral("`body` is empty");
+    if (AcpTeamWire::fresh(args)) {
+        if (config.self != QLatin1String(AcpTeam::kOrchestrator))
+            return QStringLiteral("only `orchestrator` can use `fresh`; send without it");
+        if (to == QLatin1String(AcpTeam::kOrchestrator))
+            return QStringLiteral("the orchestrator cannot be started fresh");
+    }
     return QString();
 }
 
@@ -79,6 +86,9 @@ function check(a) {
   if (CFG.recipients.indexOf(to) < 0)
     return ['no team member is named "' + to + '"; send to one of: ' + CFG.recipients.join(", "), ""];
   if (typeof a.body !== "string" || !a.body.trim()) return ["`body` is empty", ""];
+  const fresh = a.fresh === true || (typeof a.fresh === "string" && a.fresh.trim().toLowerCase() === "true");
+  if (fresh && CFG.self !== "orchestrator") return ["only `orchestrator` can use `fresh`; send without it", ""];
+  if (fresh && to === "orchestrator") return ["the orchestrator cannot be started fresh", ""];
   return ["", to];
 }
 function text(t, isError) { return { content: [{ type: "text", text: t }], isError: isError }; }
@@ -146,12 +156,24 @@ QJsonObject TeamMcp::toolDefinition(const Config &config)
                            {QStringLiteral("description"),
                             QStringLiteral("The message: everything they need, since they cannot see your "
                                            "conversation.")}};
+    QJsonObject properties{{QStringLiteral("to"), to}, {QStringLiteral("body"), body}};
+    // Only the orchestrator sees `fresh`: members cannot start anyone over.
+    if (config.self == QLatin1String(AcpTeam::kOrchestrator)) {
+        properties.insert(
+            QStringLiteral("fresh"),
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")},
+                        {QStringLiteral("description"),
+                         QStringLiteral("true = the member starts a new chat before reading this message: its "
+                                        "earlier conversation is gone (less context, lower cost). Use it when "
+                                        "the job has nothing to do with the member's earlier work, and make "
+                                        "`body` say everything it needs. It waits for the member's current turn "
+                                        "to end.")}});
+    }
     return {{QStringLiteral("name"), QLatin1String(AcpTeamWire::kToolName)},
             {QStringLiteral("description"), QLatin1String(kDescription)},
             {QStringLiteral("inputSchema"),
              QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
-                         {QStringLiteral("properties"),
-                          QJsonObject{{QStringLiteral("to"), to}, {QStringLiteral("body"), body}}},
+                         {QStringLiteral("properties"), properties},
                          {QStringLiteral("required"),
                           QJsonArray{QStringLiteral("to"), QStringLiteral("body")}},
                          {QStringLiteral("additionalProperties"), false}}}};

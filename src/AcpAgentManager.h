@@ -209,6 +209,33 @@ public:
     {
         return !m_beforeCloseHook || m_beforeCloseHook(sessionId, parent);
     }
+    // New chat for a team member's session (AcpTeamManager::newChat): the
+    // error, empty when it reset or will at the member's next idle point.
+    using TeamNewChatHook = std::function<QString(const QString &sessionId)>;
+    void setTeamNewChatHook(TeamNewChatHook hook) { m_teamNewChatHook = std::move(hook); }
+    QString teamNewChat(const QString &sessionId) const
+    {
+        return m_teamNewChatHook ? m_teamNewChatHook(sessionId) : QStringLiteral("teams are not available");
+    }
+    // The user's new chat on a team run's orchestrator (Ctrl+N, ai.restart),
+    // never an exited / failed session's Restart. `running`: the members
+    // still working (empty for any other session). `startOver`: called just
+    // before the orchestrator restarts; with `resetMembers` every open
+    // member starts over too (returns their names), else nothing changes.
+    struct TeamRestartHooks
+    {
+        std::function<QStringList(const QString &sessionId)> running;
+        std::function<QStringList(const QString &sessionId, bool resetMembers)> startOver;
+    };
+    void setTeamRestartHooks(TeamRestartHooks hooks) { m_teamRestartHooks = std::move(hooks); }
+    QStringList teamRunningMembers(const QString &sessionId) const
+    {
+        return m_teamRestartHooks.running ? m_teamRestartHooks.running(sessionId) : QStringList();
+    }
+    QStringList teamStartOver(const QString &sessionId, bool resetMembers) const
+    {
+        return m_teamRestartHooks.startOver ? m_teamRestartHooks.startOver(sessionId, resetMembers) : QStringList();
+    }
     bool sessionIsBusy(const QString &sessionId) const;
 
     // Flush the history worker and quit its thread. Called from
@@ -304,6 +331,8 @@ private:
     AcpProtocol::ScheduledJobTracker::NextFireFn m_scheduledNextFire;
     McpServersHook m_mcpServersHook;
     BeforeCloseHook m_beforeCloseHook;
+    TeamNewChatHook m_teamNewChatHook;
+    TeamRestartHooks m_teamRestartHooks;
     AcpHistoryStore *m_historyStore = nullptr;
     QThread *m_historyThread = nullptr;
     QTimer *m_idleReaperTimer = nullptr;

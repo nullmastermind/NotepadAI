@@ -50,7 +50,12 @@ QString rules(bool orchestrator)
         "once.\n"
         "- Notes from `notepadai` are NotepadAI's own notices.\n"
         "- Claude Code's SendMessage and ListAgents reach other sessions, not this team.\n");
-    if (!orchestrator) {
+    if (orchestrator) {
+        text += QStringLiteral(
+            "- When a member's next job has nothing to do with its earlier work, send it with `fresh: true`: "
+            "the member starts a new chat (no earlier context, cheaper), so the body must say everything "
+            "it needs.\n");
+    } else {
         text += QStringLiteral(
             "- You never talk to the user. When you need a decision, ask `orchestrator`. When you finish "
             "work someone gave you, tell them what you did with send_message.\n");
@@ -116,7 +121,7 @@ void AcpTeamRouter::deliverTo(const Message &m, Outcome *out)
 }
 
 AcpTeamRouter::Outcome AcpTeamRouter::send(const QString &from, const QString &to, const QString &body,
-                                           qint64 nowMs)
+                                           qint64 nowMs, bool fresh)
 {
     Outcome out;
     if (!isParticipant(from) && from != kNotepadAi) {
@@ -135,12 +140,25 @@ AcpTeamRouter::Outcome AcpTeamRouter::send(const QString &from, const QString &t
         out.error = QStringLiteral("the message is empty");
         return out;
     }
+    if (fresh && from != kOrchestrator) {
+        out.error = QStringLiteral("only `orchestrator` can start a member fresh");
+        return out;
+    }
+    if (fresh && to == kOrchestrator) {
+        out.error = QStringLiteral("the orchestrator cannot be started fresh");
+        return out;
+    }
     Message m;
     m.atMs = nowMs;
     m.from = from;
     m.to = to;
     m.body = body;
     m.notice = from == kNotepadAi;
+    m.fresh = fresh;
+    if (fresh) {
+        m_resetDue.insert(to);
+        out.reset.append(to);
+    }
     deliverTo(record(m), &out);
     // A reply to someone this turn owes one: no auto reply for them.
     if (auto it = m_awaiting.find(from); it != m_awaiting.end())
@@ -164,6 +182,37 @@ void AcpTeamRouter::addNote(const QString &to, const QString &text, qint64 nowMs
     m.passive = true;
     Outcome ignored;
     deliverTo(record(m), &ignored);
+}
+
+bool AcpTeamRouter::requestReset(const QString &name)
+{
+    if (name == kOrchestrator || !isParticipant(name))
+        return false;
+    m_resetDue.insert(name);
+    return true;
+}
+
+int AcpTeamRouter::startOver(qint64 nowMs)
+{
+    const int dropped = totalPending(); // passive notes are not messages anyone waits for
+    m_inbox.clear();
+    m_awaiting.clear();
+    m_resetDue.clear();
+    m_sinceUser = 0;
+    Message m;
+    m.atMs = nowMs;
+    m.from = kNotepadAi;
+    m.to = kOrchestrator;
+    m.body = dropped == 0 ? QStringLiteral("The user started the team over in new chats.")
+           : dropped == 1 ? QStringLiteral("The user started the team over in new chats; 1 undelivered message was "
+                                           "dropped.")
+                          : QStringLiteral("The user started the team over in new chats; %1 undelivered messages "
+                                           "were dropped.")
+                                .arg(dropped);
+    m.notice = true;
+    m.passive = true;
+    record(m); // log only: the new sessions start clean
+    return dropped;
 }
 
 bool AcpTeamRouter::hasDeliverable(const QString &name) const

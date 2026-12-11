@@ -340,6 +340,17 @@ void TestGrillMeForm::recognisesGrillMeToolCalls()
     QVERIFY(!isGrillMeToolCall(QStringLiteral("Read"), QStringLiteral("Read grill_me/ask.md"), none));
     // The old name is gone, restored sessions included.
     QVERIFY(!isGrillMeToolCall(QStringLiteral("mcp__notepadai__ask_user"), QString(), none));
+
+    // agy (Antigravity) wraps MCP calls: call_mcp_tool {ServerName, ToolName, Arguments}.
+    QVERIFY(isGrillMeToolCall(QStringLiteral("call_mcp_tool"), QStringLiteral("MCP Tool ask"),
+                              obj(R"({"ServerName":"grill_me","ToolName":"ask","Arguments":{"questions":[]}})")));
+    const QJsonObject agyNoServer{{QStringLiteral("ToolName"), QStringLiteral("ask")},
+                                  {QStringLiteral("Arguments"), QStringLiteral("{}")}};
+    QVERIFY(isGrillMeToolCall(QStringLiteral("call_mcp_tool"), QString(), agyNoServer)); // server left out
+    QVERIFY(!isGrillMeToolCall(QStringLiteral("call_mcp_tool"), QStringLiteral("MCP Tool ask"),
+                               obj(R"({"ServerName":"other","ToolName":"ask","Arguments":{}})")));
+    QVERIFY(!isGrillMeToolCall(QStringLiteral("call_mcp_tool"), QStringLiteral("MCP Tool send_message"),
+                               obj(R"({"ServerName":"grill_me","ToolName":"send_message"})")));
 }
 
 void TestGrillMeForm::unwrapsNestedArguments()
@@ -352,6 +363,13 @@ void TestGrillMeForm::unwrapsNestedArguments()
                                   {QStringLiteral("tool"), QStringLiteral("ask")},
                                   {QStringLiteral("arguments"), QStringLiteral("{\"questions\":[]}")}};
     QCOMPARE(toolArguments(stringified), direct);
+    // agy: Arguments as an object or a JSON string.
+    QCOMPARE(toolArguments(obj(R"({"ServerName":"grill_me","ToolName":"ask","Arguments":{"questions":[]}})")),
+             direct);
+    const QJsonObject agyString{{QStringLiteral("ServerName"), QStringLiteral("grill_me")},
+                                {QStringLiteral("ToolName"), QStringLiteral("ask")},
+                                {QStringLiteral("Arguments"), QStringLiteral("{\"questions\":[]}")}};
+    QCOMPARE(toolArguments(agyString), direct);
 }
 
 void TestGrillMeForm::recognisesOmpDeviceWrite()

@@ -18,6 +18,8 @@
 #include <QStringList>
 #include <QStringView>
 
+#include "McpToolCallShape.h"
+
 // How a team message looks on the wire (ADR 0008): the `send_message` tool of
 // the `team` MCP server, as each agent reports the call. Header-only so the
 // tool card can name the call without linking the team code.
@@ -83,8 +85,12 @@ inline bool isSendMessageCall(const QString &name, const QString &title, const Q
 {
     if (detail::nameMatches(name) || detail::nameMatches(title) || detail::isDeviceCall(rawInput))
         return true;
-    return rawInput.value(QStringLiteral("server")).toString() == QLatin1String(kServerName)
-        && rawInput.value(QStringLiteral("tool")).toString() == QLatin1String(kToolName);
+    if (rawInput.value(QStringLiteral("server")).toString() == QLatin1String(kServerName)
+        && rawInput.value(QStringLiteral("tool")).toString() == QLatin1String(kToolName)) {
+        return true;
+    }
+    // agy: call_mcp_tool {ServerName, ToolName, Arguments}.
+    return McpToolCallShape::wraps(name, rawInput, QLatin1String(kServerName), QLatin1String(kToolName));
 }
 
 // The call's {to, body}, wherever the agent put them.
@@ -106,6 +112,11 @@ inline QJsonObject arguments(const QJsonObject &rawInput, const QJsonObject &raw
         if (!args.isEmpty())
             return args;
     }
+    if (!McpToolCallShape::toolName(rawInput).isEmpty()) {
+        const QJsonObject args = McpToolCallShape::arguments(rawInput);
+        if (!args.isEmpty())
+            return args;
+    }
     return rawInput;
 }
 
@@ -117,6 +128,14 @@ inline QString recipient(const QJsonObject &args)
 inline QString body(const QJsonObject &args)
 {
     return args.value(QStringLiteral("body")).toString();
+}
+
+// `fresh: true` (the orchestrator starts the member over); weak models may
+// send the string "true".
+inline bool fresh(const QJsonObject &args)
+{
+    const QJsonValue v = args.value(QStringLiteral("fresh"));
+    return v.isBool() ? v.toBool() : v.toString().trimmed().compare(QLatin1String("true"), Qt::CaseInsensitive) == 0;
 }
 
 // Marker of the user-role message that carries delivered team messages.

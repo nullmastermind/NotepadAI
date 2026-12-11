@@ -48,6 +48,7 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QPointer>
+#include <QPushButton>
 #include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QTabBar>
@@ -157,6 +158,37 @@ void AiAgentDock::buildUi()
     m_teamTabs->setElideMode(Qt::ElideRight);
     m_teamTabs->hide();
     connect(m_teamTabs, &QTabBar::currentChanged, this, &AiAgentDock::onTeamTabChosen);
+    // Right-click a member's tab: New Chat (AcpTeamManager::newChat). Not on
+    // the orchestrator, nor on a member with no session (it starts new anyway).
+    m_teamTabs->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_teamTabs, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        const int tab = m_teamTabs->tabAt(pos);
+        if (tab < 0 || tab >= m_teamTabSlots.size() || tab >= m_teamTabParticipants.size()
+            || m_teamTabParticipants.at(tab) == QLatin1String(AcpTeam::kOrchestrator)) {
+            return;
+        }
+        // By id, taken before the menu's nested loop can reorder or close sessions.
+        const QString id = sessionIdAt(m_teamTabSlots.at(tab));
+        if (id.isEmpty() || !m_agentManager)
+            return;
+        auto *menu = new QMenu(this);
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        menu->setToolTipsVisible(true);
+        QAction *newChat = menu->addAction(tr("New Chat"));
+        newChat->setToolTip(tr("Close this member's conversation and start it over without its earlier "
+                               "context (after its current turn)"));
+        connect(newChat, &QAction::triggered, this, [this, id]() {
+            // Queued past the menu's close: the reset closes this session's slot.
+            QMetaObject::invokeMethod(
+                this,
+                [agents = QPointer<AcpAgentManager>(m_agentManager), id]() {
+                    if (agents)
+                        agents->teamNewChat(id);
+                },
+                Qt::QueuedConnection);
+        });
+        menu->popup(m_teamTabs->mapToGlobal(pos));
+    });
 
     m_pages = new QStackedWidget(container);
     m_stack = new QStackedWidget(m_pages);
@@ -258,6 +290,9 @@ void AiAgentDock::wireSlotSignals(Slot &slot)
                 Qt::UniqueConnection);
         connect(slot.view, &AcpSessionView::restartSessionRequested,
                 this, &AiAgentDock::onRestartFromView,
+                Qt::UniqueConnection);
+        connect(slot.view, &AcpSessionView::restartAfterFailureRequested,
+                this, &AiAgentDock::onRestartAfterFailure,
                 Qt::UniqueConnection);
         connect(slot.view, &AcpSessionView::sendWithGoalRequested,
                 this, &AiAgentDock::sendWithGoal,
@@ -437,27 +472,111 @@ void AiAgentDock::onRestartFromView()
         return;
 
     const QString id = slot->sessionId;
+    slot = nullptr; // dialogs below run nested loops that may close or move sessions
+    // The dock (WA_DeleteOnClose) can go while a dialog is open: the boxes are
+    // heap children guarded by QPointer, and `self` is checked after each.
+    const QPointer<AiAgentDock> self(this);
+    const QPointer<AcpAgentManager> agents(m_agentManager);
+    auto runningMembers = [&agents, &id]() {
+        return agents ? agents->teamRunningMembers(id) : QStringList();
+    };
+    auto processing = [this, &id]() {
+        const Slot *s = slotById(id);
+        return s && s->model && s->model->isProcessing();
+    };
+    // Runs `box` modally and deletes it; the clicked button's role, InvalidRole
+    // when closed without one or when the dock went meanwhile (then the box
+    // went with it). Read before the delete: the buttons go with the box.
+    auto ask = [this, &self](QMessageBox *box) {
+        const QPointer<QMessageBox> guard(box);
+        m_restartDialogShowing = true;
+        box->exec();
+        if (!self)
+            return QMessageBox::InvalidRole;
+        m_restartDialogShowing = false;
+        QMessageBox::ButtonRole role = QMessageBox::InvalidRole;
+        if (guard && guard->clickedButton())
+            role = guard->buttonRole(guard->clickedButton());
+        delete guard.data();
+        return role;
+    };
+
+    // A team run's orchestrator starts its members over too (members that
+    // are idle without asking); members still working are named in the one
+    // dialog, which also covers the orchestrator's own running prompt.
+    bool resetMembers = true;
+    QStringList busy = runningMembers();
     // Mirror closeEvent's safety net: a restart is destructive to the running
     // turn, so confirm if the agent is mid-prompt. The manager tears down the
     // old connection during rebind, which would cancel the in-flight call.
-    if (slot->model && slot->model->isProcessing()) {
-        m_restartDialogShowing = true;
-        const QMessageBox::StandardButton choice = QMessageBox::question(
-            this,
-            tr("AI Agent"),
-            tr("A prompt is still running. Restart the session anyway?"),
-            QMessageBox::Yes | QMessageBox::No,
-            QMessageBox::No);
-        m_restartDialogShowing = false;
-        if (choice != QMessageBox::Yes)
+    if (busy.isEmpty() && processing()) {
+        auto *box = new QMessageBox(QMessageBox::Question, tr("AI Agent"),
+                                    tr("A prompt is still running. Restart the session anyway?"),
+                                    QMessageBox::Yes | QMessageBox::No, this);
+        box->setDefaultButton(QMessageBox::No);
+        if (ask(box) != QMessageBox::YesRole || !self)
             return;
-        slot = slotById(id);
-        if (!slot)
-            return;
-        if (slot->connection)
-            slot->connection->cancelPrompt();
+        // A member may have started working while the box was open: it gets asked about.
+        busy = runningMembers();
     }
+    if (!busy.isEmpty()) {
+        const QString names = busy.join(QStringLiteral(", "));
+        auto *box = new QMessageBox(this);
+        box->setIcon(QMessageBox::Question);
+        box->setWindowTitle(tr("New Chat"));
+        box->setText(processing() ? tr("The orchestrator and these team members are still working: %1.").arg(names)
+                                  : tr("These team members are still working: %1.").arg(names));
+        box->setInformativeText(tr("Start the whole team over in new chats, or only the orchestrator (the members "
+                                   "keep their chats)?"));
+        box->addButton(tr("Stop Members and Start Over"), QMessageBox::DestructiveRole);
+        box->addButton(tr("Start Over Orchestrator Only"), QMessageBox::AcceptRole);
+        box->setDefaultButton(box->addButton(QMessageBox::Cancel));
+        const QMessageBox::ButtonRole role = ask(box);
+        if (!self || (role != QMessageBox::DestructiveRole && role != QMessageBox::AcceptRole))
+            return;
+        resetMembers = role == QMessageBox::DestructiveRole;
+    }
+    if (!slotById(id))
+        return;
+    // Members first, while the orchestrator they open next to is still alive,
+    // and before the orchestrator's cancel: the router is clean by then, so
+    // that turn's end owes nobody an auto reply. No-op for a session that is
+    // no team run's orchestrator.
+    if (agents) {
+        agents->teamStartOver(id, resetMembers);
+        if (!self)
+            return;
+    }
+    Slot *current = slotById(id);
+    if (!current)
+        return;
+    if (current->connection && current->model && current->model->isProcessing())
+        current->connection->cancelPrompt();
     emit restartRequested(id);
+}
+
+bool AiAgentDock::showsSession(const QString &sessionId) const
+{
+    if (!m_notStartedFor.isEmpty() || (m_pages && m_pages->currentWidget() != m_stack))
+        return false;
+    return sessionIdAt(m_current) == sessionId;
+}
+
+void AiAgentDock::clearActivity(const QString &sessionId)
+{
+    Slot *slot = slotById(sessionId);
+    if (!slot || !slot->hasActivity)
+        return;
+    slot->hasActivity = false;
+    refreshActivityIcon();
+    pushStripSnapshots(); // refreshes the team tabs too
+}
+
+void AiAgentDock::onRestartAfterFailure()
+{
+    Slot *slot = slotForView(qobject_cast<AcpSessionView *>(sender()));
+    if (slot)
+        emit restartRequested(slot->sessionId);
 }
 
 void AiAgentDock::onProcessingChanged(bool processing)

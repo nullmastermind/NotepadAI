@@ -1531,7 +1531,7 @@ void AcpSessionView::onResumeFailed(const QString &reason)
     setInputPlaceholder(tr("Restart to start a new session"));
     updateSendButton();
     setBanner(tr("Can't continue this session: %1").arg(reason), BannerKind::Error);
-    setBannerAction(tr("Restart"), [this]() { emit restartSessionRequested(); });
+    setBannerAction(tr("Restart"), [this]() { emit restartAfterFailureRequested(); });
 }
 
 void AcpSessionView::insertTimelineWidget(QWidget *w, bool syncWidth)

@@ -12,6 +12,7 @@
 #define ACP_TEAM_ROUTER_H
 
 #include <QHash>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -41,6 +42,8 @@ public:
         bool notice = false;
         // Travels only with the next delivery; never starts a turn by itself.
         bool passive = false;
+        // Sent with `fresh`: the recipient's session was due a reset first.
+        bool fresh = false;
     };
 
     // What a change made deliverable: participants whose sessions should be
@@ -50,6 +53,9 @@ public:
         QString error; // send() refused it; nothing changed
         QStringList wake;
         QVector<Message> sent; // auto replies and notices it produced
+        // Members whose session starts over (new chat) before their next
+        // delivery; the manager resets it at their next idle point.
+        QStringList reset;
     };
 
     enum class TurnEnd : std::uint8_t { Completed, Cancelled, Failed, Exited };
@@ -72,7 +78,22 @@ public:
     bool isParticipant(const QString &name) const { return m_participants.contains(name); }
 
     // A participant sent a team message (its send_message call completed).
-    Outcome send(const QString &from, const QString &to, const QString &body, qint64 nowMs);
+    // `fresh` (orchestrator only, never to itself or to the orchestrator):
+    // the recipient's session starts over before this message reaches it;
+    // messages already waiting go to the new session, in order.
+    Outcome send(const QString &from, const QString &to, const QString &body, qint64 nowMs, bool fresh = false);
+    // New chat without a message (the user, ai.teamNewChat): false when
+    // `name` is not a member.
+    bool requestReset(const QString &name);
+    // A reset waits for `name`'s next idle point (turn and its work ended).
+    bool resetDue(const QString &name) const { return m_resetDue.contains(name); }
+    // The manager is resetting (or opening) the session: clears the flag.
+    bool takeReset(const QString &name) { return m_resetDue.remove(name); }
+    // The user started the whole team over (new chat on the orchestrator,
+    // members reset): every mailbox, owed auto reply, pending reset and the
+    // loop count go; a notice records it in the log only (never delivered).
+    // Returns how many undelivered messages were dropped.
+    int startOver(qint64 nowMs);
     // A NotepadAI note for `to` that rides on its next delivery.
     void addNote(const QString &to, const QString &text, qint64 nowMs);
 
@@ -118,6 +139,7 @@ private:
     QHash<QString, QVector<Message>> m_inbox; // undelivered team messages per recipient
     // name -> senders its open turn still owes a reply, in delivery order.
     QHash<QString, QStringList> m_awaiting;
+    QSet<QString> m_resetDue; // members whose session starts over before the next delivery
     QVector<Message> m_log;
     qint64 m_serial = 0;
     int m_sinceUser = 0;

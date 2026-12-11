@@ -82,7 +82,7 @@ api -d '{"command":"terminal.state","args":{"tab":7},"until":{"taskState":["succ
 
 - `chat.turnStarted`, `chat.turnEnded`, `chat.waitingForUser` (`session`)
 - `terminal.taskExited`, `terminal.exited` (`tab`, `exitCode`)
-- `team.message`: a team run's message, auto reply or NotepadAI note (`run`, `serial`, `from`, `to`, `body`, `autoReply`, `notice`)
+- `team.message`: a team run's message, auto reply or NotepadAI note (`run`, `serial`, `from`, `to`, `body`, `autoReply`, `notice`, `fresh`: the orchestrator started the recipient over in a new chat)
 - `action`: each command an external agent ran (`op`, `label`, `ok`, `args`)
 
 ## Recipes
@@ -172,7 +172,7 @@ run ai.startTeam '{"team":"Web","prompt":"Add CSV export"}'   # {"run": ..., "or
 api -d '{"command":"ai.state","args":{"session":"<orchestratorSession>"},"until":{"settled":true},"timeout":600}' "$NOTEPADAI_URL/wait"
 run ai.teamMessages '{"run":"<run>","since":0}'          # who told whom what; pass the last `serial` next time
 ```
-A participant can start on a chosen model and effort: `run ai.agentModels '{"agent":"<id>"}'` lists the ids the agent offers (it starts the agent briefly the first time), then pass `model` / `effort` on a member or `orchestratorModel` / `orchestratorEffort` on the team; left out, the agent's default. A member starts in the orchestrator's permission mode. The user talks to the orchestrator; members open on their first message and work in the same folder. The orchestrator's `working` stays true while any member works or a message waits. `ai.teamRun` shows each participant's session; answer a member's permission with `ai.permission` on its session. Closing the orchestrator ends the run: `ai.close` refuses with `needs: "members"` until you pass `close` or `keep`.
+A participant can start on a chosen model and effort: `run ai.agentModels '{"agent":"<id>"}'` lists the ids the agent offers (it starts the agent briefly the first time), then pass `model` / `effort` on a member or `orchestratorModel` / `orchestratorEffort` on the team; left out, the agent's default. A member starts in the orchestrator's permission mode. The user talks to the orchestrator; members open on their first message and work in the same folder. The orchestrator's `working` stays true while any member works or a message waits. `ai.teamRun` shows each participant's session; answer a member's permission with `ai.permission` on its session. Closing the orchestrator ends the run: `ai.close` refuses with `needs: "members"` until you pass `close` or `keep`. To give a member a job unrelated to its earlier work without that context, `run ai.teamNewChat '{"run":"<run>","member":"backend"}'`: its session closes (kept in history) and a new one opens in the same team tab, at once or, with `waiting: true`, when its current turn ends. `ai.restart` on the orchestrator starts the whole team over: members with an open session get new chats too (`membersReset`) and undelivered team messages are dropped; while a member works it answers 409 `needs: "members"` until you pass `reset` (stop them too) or `keep` (orchestrator only).
 
 Another app's window in a tab (Windows): `embed.list`, then `embed.window {"handle"}`; `tabs.close` gives it back.
 

@@ -2951,6 +2951,7 @@ target_sources(test_acp_team PRIVATE
     ${CMAKE_SOURCE_DIR}/src/AcpTeamRouter.cpp
     ${CMAKE_SOURCE_DIR}/src/AcpTeamRouter.h
     ${CMAKE_SOURCE_DIR}/src/AcpTeamWire.h
+    ${CMAKE_SOURCE_DIR}/src/McpToolCallShape.h
     ${CMAKE_SOURCE_DIR}/src/ApplicationSettings.cpp
     ${CMAKE_SOURCE_DIR}/src/ApplicationSettings.h
     ${CMAKE_SOURCE_DIR}/src/McpStdio.cpp

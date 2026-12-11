@@ -10,6 +10,8 @@
 
 #include "GrillMeForm.h"
 
+#include "McpToolCallShape.h"
+
 #include <QJsonDocument>
 #include <QSet>
 #include <QStringList>
@@ -528,6 +530,12 @@ QJsonObject toolArguments(const QJsonObject &rawInput, const QJsonObject &rawOut
         if (!args.isEmpty())
             return args;
     }
+    // agy: call_mcp_tool {ServerName, ToolName, Arguments}.
+    if (!McpToolCallShape::toolName(rawInput).isEmpty()) {
+        const QJsonObject args = McpToolCallShape::arguments(rawInput);
+        if (!args.isEmpty())
+            return args;
+    }
     return rawInput;
 }
 
@@ -653,8 +661,11 @@ bool isGrillMeToolCall(const QString &name, const QString &title, const QJsonObj
 {
     if (nameMatches(name) || nameMatches(title) || isGrillMeDevice(rawInput))
         return true;
-    return rawInput.value(QStringLiteral("server")).toString() == QLatin1String(kServerName)
-        && rawInput.value(QStringLiteral("tool")).toString() == QLatin1String(kToolName);
+    if (rawInput.value(QStringLiteral("server")).toString() == QLatin1String(kServerName)
+        && rawInput.value(QStringLiteral("tool")).toString() == QLatin1String(kToolName)) {
+        return true;
+    }
+    return McpToolCallShape::wraps(name, rawInput, QLatin1String(kServerName), QLatin1String(kToolName));
 }
 
 namespace {

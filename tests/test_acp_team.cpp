@@ -14,8 +14,11 @@
 #include <QtTest>
 #include <QCoreApplication>
 #include <QJsonArray>
+#include <QJsonDocument>
+#include <QProcess>
 #include <QSettings>
 #include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 
 #include "AcpModelCatalog.h"
@@ -95,7 +98,10 @@ private slots:
     void mcp_acceptsKnownRecipient();
     void mcp_refusesUnknownSelfAndEmpty();
     void mcp_serverEntryLocal();
+    void mcp_freshOnlyForOrchestrator();
+    void mcp_freshNodeScriptParity();
     void wire_detectsEveryAgentShape();
+    void wire_freshAcrossAgentShapes();
 
     void router_deliversBatchAndOwesReply();
     void router_replyCancelsAutoReply();
@@ -111,6 +117,14 @@ private slots:
     void router_preambles();
     void router_preamblesKeepMultiLineJobs();
     void router_summary();
+    void router_freshMarksResetAndLogs();
+    void router_freshWaitsForTurnAndKeepsOrder();
+    void router_freshRefused();
+    void router_freshEdgeCases();
+    void router_startOverClearsEverything();
+    void router_startOverThenNewMessagesFlow();
+    void router_startOverIgnoresPassiveNotes();
+    void wire_agyCallMcpTool();
 
 private:
     QTemporaryDir m_dir;
@@ -445,6 +459,152 @@ void TestAcpTeam::mcp_serverEntryLocal()
     QVERIFY(remote.value(QStringLiteral("args")).toArray().at(2).toString().contains(QStringLiteral("\"self\":\"backend\"")));
 }
 
+void TestAcpTeam::mcp_freshOnlyForOrchestrator()
+{
+    auto schemaHasFresh = [](const TeamMcp::Config &config) {
+        return TeamMcp::toolDefinition(config).value(QStringLiteral("inputSchema")).toObject()
+            .value(QStringLiteral("properties")).toObject().contains(QStringLiteral("fresh"));
+    };
+    const TeamMcp::Config orch = TeamMcp::configFromArgs("orchestrator", "backend,tester");
+    const TeamMcp::Config member = TeamMcp::configFromArgs("backend", "orchestrator,tester");
+    QVERIFY(schemaHasFresh(orch));
+    QVERIFY(!schemaHasFresh(member));
+
+    QJsonObject reply = TeamMcp::handle(orch, callMsg({{QStringLiteral("to"), QStringLiteral("tester")},
+                                                       {QStringLiteral("body"), QStringLiteral("New job")},
+                                                       {QStringLiteral("fresh"), true}}));
+    QVERIFY(!isError(reply));
+    reply = TeamMcp::handle(member, callMsg({{QStringLiteral("to"), QStringLiteral("tester")},
+                                             {QStringLiteral("body"), QStringLiteral("x")},
+                                             {QStringLiteral("fresh"), true}}));
+    QVERIFY(isError(reply));
+    QVERIFY(replyText(reply).contains(QStringLiteral("only `orchestrator`")));
+    // Member sending fresh to orchestrator, or string " TRUE ", is refused too.
+    reply = TeamMcp::handle(member, callMsg({{QStringLiteral("to"), QStringLiteral("orchestrator")},
+                                             {QStringLiteral("body"), QStringLiteral("x")},
+                                             {QStringLiteral("fresh"), true}}));
+    QVERIFY(isError(reply));
+    QVERIFY(replyText(reply).contains(QStringLiteral("only `orchestrator`")));
+    reply = TeamMcp::handle(member, callMsg({{QStringLiteral("to"), QStringLiteral("tester")},
+                                             {QStringLiteral("body"), QStringLiteral("x")},
+                                             {QStringLiteral("fresh"), QStringLiteral(" TRUE ")}}));
+    QVERIFY(isError(reply));
+    QVERIFY(replyText(reply).contains(QStringLiteral("only `orchestrator`")));
+    // Orchestrator sending fresh to itself is refused; string "true" to a member works.
+    reply = TeamMcp::handle(orch, callMsg({{QStringLiteral("to"), QStringLiteral("orchestrator")},
+                                           {QStringLiteral("body"), QStringLiteral("x")},
+                                           {QStringLiteral("fresh"), true}}));
+    QVERIFY(isError(reply));
+    QVERIFY(replyText(reply).contains(QStringLiteral("yourself")));
+    reply = TeamMcp::handle(orch, callMsg({{QStringLiteral("to"), QStringLiteral("tester")},
+                                           {QStringLiteral("body"), QStringLiteral("New job")},
+                                           {QStringLiteral("fresh"), QStringLiteral("true")}}));
+    QVERIFY(!isError(reply));
+    // fresh: false (or a weak model's "false") is an ordinary message.
+    reply = TeamMcp::handle(member, callMsg({{QStringLiteral("to"), QStringLiteral("tester")},
+                                             {QStringLiteral("body"), QStringLiteral("x")},
+                                             {QStringLiteral("fresh"), QStringLiteral("false")}}));
+    QVERIFY(!isError(reply));
+    // The remote script carries the same check.
+    QVERIFY(TeamMcp::nodeScript(member).contains(QStringLiteral("only `orchestrator` can use `fresh`")));
+
+    QVERIFY(AcpTeamWire::fresh({{QStringLiteral("fresh"), true}}));
+    QVERIFY(AcpTeamWire::fresh({{QStringLiteral("fresh"), QStringLiteral(" True")}}));
+    QVERIFY(!AcpTeamWire::fresh({{QStringLiteral("fresh"), false}}));
+    QVERIFY(!AcpTeamWire::fresh({}));
+}
+
+void TestAcpTeam::mcp_freshNodeScriptParity()
+{
+    const QString node = QStandardPaths::findExecutable(QStringLiteral("node"));
+    if (node.isEmpty())
+        QSKIP("node is not on PATH");
+    auto runScript = [&node](const TeamMcp::Config &cfg, const QList<QJsonObject> &reqs) {
+        QHash<int, QJsonObject> replies;
+        QProcess proc;
+        proc.start(node, {QStringLiteral("-e"), TeamMcp::nodeScript(cfg)});
+        if (!proc.waitForStarted(10000))
+            return replies;
+        for (const QJsonObject &r : reqs)
+            proc.write(QJsonDocument(r).toJson(QJsonDocument::Compact) + '\n');
+        proc.closeWriteChannel();
+        if (!proc.waitForFinished(10000))
+            return replies;
+        for (const QByteArray &line : proc.readAllStandardOutput().trimmed().split('\n')) {
+            if (line.trimmed().isEmpty())
+                continue;
+            const QJsonObject o = QJsonDocument::fromJson(line).object();
+            replies.insert(o.value(QStringLiteral("id")).toInt(), o);
+        }
+        return replies;
+    };
+    auto req = [](int id, const QString &method, const QJsonObject &params = {}) {
+        return QJsonObject{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                           {QStringLiteral("id"), id},
+                           {QStringLiteral("method"), method},
+                           {QStringLiteral("params"), params}};
+    };
+    auto callParams = [](const QJsonValue &args) {
+        return QJsonObject{{QStringLiteral("name"), QStringLiteral("send_message")},
+                           {QStringLiteral("arguments"), args}};
+    };
+
+    const TeamMcp::Config orch = TeamMcp::configFromArgs("orchestrator", "backend,tester");
+    const auto orchOut = runScript(
+        orch,
+        {req(1, QStringLiteral("tools/list")),
+         req(2, QStringLiteral("tools/call"),
+             callParams(QJsonObject{{QStringLiteral("to"), QStringLiteral("tester")},
+                                    {QStringLiteral("body"), QStringLiteral("New")},
+                                    {QStringLiteral("fresh"), true}})),
+         req(3, QStringLiteral("tools/call"),
+             callParams(QJsonObject{{QStringLiteral("to"), QStringLiteral("tester")},
+                                    {QStringLiteral("body"), QStringLiteral("New")},
+                                    {QStringLiteral("fresh"), QStringLiteral(" True ")}})),
+         req(4, QStringLiteral("tools/call"),
+             callParams(QJsonObject{{QStringLiteral("to"), QStringLiteral("orchestrator")},
+                                    {QStringLiteral("body"), QStringLiteral("x")},
+                                    {QStringLiteral("fresh"), true}}))});
+    QCOMPARE(orchOut.size(), 4);
+    QVERIFY(orchOut.value(1).value(QStringLiteral("result")).toObject().value(QStringLiteral("tools")).toArray()
+                .first().toObject().value(QStringLiteral("inputSchema")).toObject()
+                .value(QStringLiteral("properties")).toObject().contains(QStringLiteral("fresh")));
+    QVERIFY(!isError(orchOut.value(2)));
+    QVERIFY(!isError(orchOut.value(3)));
+    QVERIFY(isError(orchOut.value(4)));
+    QVERIFY(replyText(orchOut.value(4)).contains(QStringLiteral("yourself")));
+
+    const TeamMcp::Config member = TeamMcp::configFromArgs("backend", "orchestrator,tester");
+    const auto memberOut = runScript(
+        member,
+        {req(1, QStringLiteral("tools/list")),
+         req(2, QStringLiteral("tools/call"),
+             callParams(QJsonObject{{QStringLiteral("to"), QStringLiteral("tester")},
+                                    {QStringLiteral("body"), QStringLiteral("x")},
+                                    {QStringLiteral("fresh"), true}})),
+         req(3, QStringLiteral("tools/call"),
+             callParams(QJsonObject{{QStringLiteral("to"), QStringLiteral("orchestrator")},
+                                    {QStringLiteral("body"), QStringLiteral("x")},
+                                    {QStringLiteral("fresh"), QStringLiteral(" TRUE ")}})),
+         req(4, QStringLiteral("tools/call"),
+             callParams(QStringLiteral("{\"to\":\"tester\",\"body\":\"x\",\"fresh\":true}"))),
+         req(5, QStringLiteral("tools/call"),
+             callParams(QJsonObject{{QStringLiteral("to"), QStringLiteral("tester")},
+                                    {QStringLiteral("body"), QStringLiteral("x")},
+                                    {QStringLiteral("fresh"), QStringLiteral("false")}}))});
+    QCOMPARE(memberOut.size(), 5);
+    QVERIFY(!memberOut.value(1).value(QStringLiteral("result")).toObject().value(QStringLiteral("tools")).toArray()
+                 .first().toObject().value(QStringLiteral("inputSchema")).toObject()
+                 .value(QStringLiteral("properties")).toObject().contains(QStringLiteral("fresh")));
+    QVERIFY(isError(memberOut.value(2)));
+    QVERIFY(replyText(memberOut.value(2)).contains(QStringLiteral("only `orchestrator`")));
+    QVERIFY(isError(memberOut.value(3)));
+    QVERIFY(replyText(memberOut.value(3)).contains(QStringLiteral("only `orchestrator`")));
+    QVERIFY(isError(memberOut.value(4)));
+    QVERIFY(replyText(memberOut.value(4)).contains(QStringLiteral("only `orchestrator`")));
+    QVERIFY(!isError(memberOut.value(5)));
+}
+
 void TestAcpTeam::wire_detectsEveryAgentShape()
 {
     const QJsonObject args{{QStringLiteral("to"), QStringLiteral("tester")}, {QStringLiteral("body"), QStringLiteral("hi")}};
@@ -466,6 +626,25 @@ void TestAcpTeam::wire_detectsEveryAgentShape()
     QVERIFY(!AcpTeamWire::isSendMessageCall(QString(), QStringLiteral("mcp__myteam__send_message"), args));
     QVERIFY(!AcpTeamWire::isSendMessageCall(QStringLiteral("read"), QStringLiteral("Read"),
                                             {{QStringLiteral("path"), QStringLiteral("xd://mcp__team_send_message")}}));
+}
+
+void TestAcpTeam::wire_freshAcrossAgentShapes()
+{
+    // Claude Code: direct rawInput.
+    const QJsonObject claude{{QStringLiteral("to"), QStringLiteral("tester")},
+                             {QStringLiteral("body"), QStringLiteral("Fresh job")},
+                             {QStringLiteral("fresh"), true}};
+    QVERIFY(AcpTeamWire::fresh(AcpTeamWire::arguments(claude)));
+    // Codex: nested arguments object.
+    const QJsonObject codex{{QStringLiteral("server"), QStringLiteral("team")},
+                            {QStringLiteral("tool"), QStringLiteral("send_message")},
+                            {QStringLiteral("arguments"), claude}};
+    QVERIFY(AcpTeamWire::fresh(AcpTeamWire::arguments(codex)));
+    // omp: JSON string inside `content`.
+    const QJsonObject omp{{QStringLiteral("path"), QStringLiteral("xd://mcp__team_send_message")},
+                          {QStringLiteral("content"),
+                           QStringLiteral("{\"to\":\"backend\",\"body\":\"Fresh\",\"fresh\":true}")}};
+    QVERIFY(AcpTeamWire::fresh(AcpTeamWire::arguments(omp)));
 }
 
 void TestAcpTeam::router_deliversBatchAndOwesReply()
@@ -686,6 +865,309 @@ void TestAcpTeam::router_summary()
     QCOMPARE(AcpTeamWire::summaryOf(QStringLiteral("Message from `a`:\nx\n\nAuto reply from `b` (its turn…):\ny\n\n"
                                                      "Message from `a`:\nz")),
              QStringLiteral("3 messages from a, b"));
+}
+
+void TestAcpTeam::router_freshMarksResetAndLogs()
+{
+    AcpTeamRouter r(sampleTeam());
+    const auto out = r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("Unrelated job"),
+                            kNow, /*fresh=*/true);
+    QVERIFY(out.error.isEmpty());
+    QCOMPARE(out.reset, QStringList{QStringLiteral("backend")});
+    QCOMPARE(out.wake, QStringList{QStringLiteral("backend")});
+    QVERIFY(r.resetDue(QStringLiteral("backend")));
+    QVERIFY(r.log().constLast().fresh);
+    QVERIFY(r.hasDeliverable(QStringLiteral("backend")));
+    QVERIFY(r.takeReset(QStringLiteral("backend")));
+    QVERIFY(!r.resetDue(QStringLiteral("backend")));
+    QVERIFY(!r.takeReset(QStringLiteral("backend")));
+    // An ordinary message neither flags nor resets.
+    const auto plain = r.send(QStringLiteral("orchestrator"), QStringLiteral("tester"), QStringLiteral("x"), kNow);
+    QVERIFY(plain.reset.isEmpty());
+    QVERIFY(!r.resetDue(QStringLiteral("tester")));
+    QVERIFY(!r.log().constLast().fresh);
+    // The orchestrator's briefing tells it about `fresh`; members' do not.
+    QVERIFY(AcpTeamRouter::orchestratorPreamble(sampleTeam()).contains(QStringLiteral("`fresh: true`")));
+    QVERIFY(!AcpTeamRouter::memberPreamble(sampleTeam(), QStringLiteral("backend")).contains(QStringLiteral("fresh")));
+}
+
+void TestAcpTeam::router_freshWaitsForTurnAndKeepsOrder()
+{
+    AcpTeamRouter r(sampleTeam());
+    // backend is in a team turn the orchestrator started.
+    r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("Old job"), kNow);
+    QVERIFY(r.takeDelivery(QStringLiteral("backend")));
+    QVERIFY(r.inTurn(QStringLiteral("backend")));
+    // Mid-turn: a tester message, then the orchestrator's fresh job.
+    r.send(QStringLiteral("tester"), QStringLiteral("backend"), QStringLiteral("First"), kNow);
+    r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("Second"), kNow, true);
+    QVERIFY(r.resetDue(QStringLiteral("backend")));
+    QVERIFY(r.inTurn(QStringLiteral("backend"))); // the reset waits for the turn
+    // The old turn still owes the orchestrator its auto reply.
+    const auto ended = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Completed,
+                                   QStringLiteral("Old job done"), kNow);
+    QCOMPARE(ended.sent.size(), 1);
+    QVERIFY(ended.sent.first().autoReply);
+    QCOMPARE(ended.sent.first().to, QStringLiteral("orchestrator"));
+    // The reset is still due, and the session closing loses nothing.
+    QVERIFY(r.resetDue(QStringLiteral("backend")));
+    r.sessionGone(QStringLiteral("backend"), kNow);
+    QVERIFY(r.takeReset(QStringLiteral("backend")));
+    QCOMPARE(r.pending(QStringLiteral("backend")), 2);
+    const auto d = r.takeDelivery(QStringLiteral("backend"));
+    QVERIFY(d);
+    const qsizetype first = d->display.indexOf(QStringLiteral("First"));
+    const qsizetype second = d->display.indexOf(QStringLiteral("Second"));
+    QVERIFY(first >= 0 && second > first);
+}
+
+void TestAcpTeam::router_freshRefused()
+{
+    AcpTeamRouter r(sampleTeam());
+    QVERIFY(!r.send(QStringLiteral("tester"), QStringLiteral("backend"), QStringLiteral("x"), kNow, true).error.isEmpty());
+    QVERIFY(!r.send(QStringLiteral("backend"), QStringLiteral("orchestrator"), QStringLiteral("x"), kNow, true)
+                 .error.isEmpty());
+    QVERIFY(!r.resetDue(QStringLiteral("backend")));
+    QCOMPARE(r.totalPending(), 0);
+    QVERIFY(r.log().isEmpty());
+    // New chat without a message: members only.
+    QVERIFY(!r.requestReset(QStringLiteral("orchestrator")));
+    QVERIFY(!r.requestReset(QStringLiteral("docs")));
+    QVERIFY(r.requestReset(QStringLiteral("tester")));
+    QVERIFY(r.resetDue(QStringLiteral("tester")));
+    QVERIFY(!r.hasDeliverable(QStringLiteral("tester")));
+}
+
+void TestAcpTeam::router_freshEdgeCases()
+{
+    AcpTeamRouter r(sampleTeam());
+    // Orchestrator fresh to self, and notepadai fresh to anyone, are refused.
+    QVERIFY(!r.send(QStringLiteral("orchestrator"), QStringLiteral("orchestrator"), QStringLiteral("x"), kNow, true)
+                 .error.isEmpty());
+    QVERIFY(!r.send(QStringLiteral("notepadai"), QStringLiteral("backend"), QStringLiteral("x"), kNow, true)
+                 .error.isEmpty());
+    QVERIFY(!r.send(QStringLiteral("notepadai"), QStringLiteral("orchestrator"), QStringLiteral("x"), kNow, true)
+                 .error.isEmpty());
+    QVERIFY(!r.resetDue(QStringLiteral("backend")));
+    QVERIFY(r.log().isEmpty());
+
+    // Two fresh messages + a normal follow-up before reset: one reset, order kept.
+    QVERIFY(r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("M1"), kNow, true)
+                .error.isEmpty());
+    QVERIFY(r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("M2"), kNow, true)
+                .error.isEmpty());
+    QVERIFY(r.send(QStringLiteral("tester"), QStringLiteral("backend"), QStringLiteral("M3"), kNow)
+                .error.isEmpty());
+    QVERIFY(r.resetDue(QStringLiteral("backend")));
+    QCOMPARE(r.log().size(), 3);
+    QVERIFY(r.log().at(0).fresh);
+    QVERIFY(r.log().at(1).fresh);
+    QVERIFY(!r.log().at(2).fresh);
+    QCOMPARE(r.sinceUser(), 3);
+    QVERIFY(r.takeReset(QStringLiteral("backend")));
+    QVERIFY(!r.resetDue(QStringLiteral("backend")));
+    const auto d = r.takeDelivery(QStringLiteral("backend"));
+    QVERIFY(d);
+    QCOMPARE(d->count, 3);
+    const qsizetype m1 = d->display.indexOf(QStringLiteral("M1"));
+    const qsizetype m2 = d->display.indexOf(QStringLiteral("M2"));
+    const qsizetype m3 = d->display.indexOf(QStringLiteral("M3"));
+    QVERIFY(m1 >= 0 && m2 > m1 && m3 > m2);
+
+    // Cancelled / failed old turn with fresh pending: auto reply still goes out and reset stays due.
+    QVERIFY(r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("AfterCancel"), kNow, true)
+                .error.isEmpty());
+    const auto cancelled = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Cancelled, QString(), kNow);
+    QCOMPARE(cancelled.sent.size(), 2); // owes orchestrator and tester
+    QVERIFY(r.resetDue(QStringLiteral("backend")));
+    QVERIFY(r.takeReset(QStringLiteral("backend")));
+    const auto afterCancel = r.takeDelivery(QStringLiteral("backend"));
+    QVERIFY(afterCancel);
+    QVERIFY(afterCancel->display.contains(QStringLiteral("AfterCancel")));
+
+    // Failed old turn with fresh pending: auto reply still carries error and reset stays due.
+    QVERIFY(r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("AfterFail"), kNow, true)
+                .error.isEmpty());
+    const auto failed = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Failed,
+                                    QStringLiteral("boom"), kNow);
+    QCOMPARE(failed.sent.size(), 1);
+    QCOMPARE(failed.sent.first().to, QStringLiteral("orchestrator"));
+    QVERIFY(failed.sent.first().body.contains(QStringLiteral("boom")));
+    QVERIFY(r.resetDue(QStringLiteral("backend")));
+    QVERIFY(r.takeReset(QStringLiteral("backend")));
+    const auto afterFail = r.takeDelivery(QStringLiteral("backend"));
+    QVERIFY(afterFail);
+    QVERIFY(afterFail->display.contains(QStringLiteral("AfterFail")));
+
+    // requestReset twice is idempotent and preserves subsequent messages.
+    AcpTeamRouter r2(sampleTeam());
+    QVERIFY(r2.requestReset(QStringLiteral("tester")));
+    QVERIFY(r2.requestReset(QStringLiteral("tester")));
+    QVERIFY(r2.resetDue(QStringLiteral("tester")));
+    QVERIFY(!r2.hasDeliverable(QStringLiteral("tester")));
+    QVERIFY(r2.send(QStringLiteral("orchestrator"), QStringLiteral("tester"), QStringLiteral("Go"), kNow)
+                .error.isEmpty());
+    QVERIFY(r2.resetDue(QStringLiteral("tester")));
+    QVERIFY(r2.hasDeliverable(QStringLiteral("tester")));
+    QVERIFY(r2.takeReset(QStringLiteral("tester")));
+    QVERIFY(!r2.resetDue(QStringLiteral("tester")));
+    const auto go = r2.takeDelivery(QStringLiteral("tester"));
+    QVERIFY(go);
+    QVERIFY(go->display.contains(QStringLiteral("Go")));
+}
+
+void TestAcpTeam::router_startOverClearsEverything()
+{
+    AcpTeamRouter r(sampleTeam());
+    // Put backend in a team turn that owes orchestrator an auto reply.
+    r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("Old task"), kNow);
+    QVERIFY(r.takeDelivery(QStringLiteral("backend")));
+    QVERIFY(r.inTurn(QStringLiteral("backend")));
+
+    // Queue waiting messages for both a member and orchestrator, plus pending resets.
+    r.send(QStringLiteral("tester"), QStringLiteral("orchestrator"), QStringLiteral("Status"), kNow);
+    r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("Next fresh"), kNow, true);
+    r.send(QStringLiteral("backend"), QStringLiteral("tester"), QStringLiteral("Check"), kNow);
+    QVERIFY(r.requestReset(QStringLiteral("tester")));
+    QCOMPARE(r.totalPending(), 3);
+    QVERIFY(r.sinceUser() > 0);
+    QVERIFY(r.resetDue(QStringLiteral("backend")));
+    QVERIFY(r.resetDue(QStringLiteral("tester")));
+
+    const int dropped = r.startOver(kNow + 50);
+    QCOMPARE(dropped, 3);
+    QCOMPARE(r.totalPending(), 0);
+    QCOMPARE(r.pending(QStringLiteral("orchestrator")), 0);
+    QCOMPARE(r.pending(QStringLiteral("backend")), 0);
+    QCOMPARE(r.pending(QStringLiteral("tester")), 0);
+    QVERIFY(!r.inTurn(QStringLiteral("backend")));
+    QVERIFY(!r.inTurn(QStringLiteral("orchestrator")));
+    QVERIFY(!r.resetDue(QStringLiteral("backend")));
+    QVERIFY(!r.resetDue(QStringLiteral("tester")));
+    QCOMPARE(r.sinceUser(), 0);
+
+    // Late turnEnded / sessionGone from the old turn must not produce auto replies.
+    const auto lateEnd = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Completed,
+                                     QStringLiteral("Late reply"), kNow + 60);
+    QVERIFY(lateEnd.sent.isEmpty());
+    QVERIFY(lateEnd.wake.isEmpty());
+    const auto lateGone = r.sessionGone(QStringLiteral("backend"), kNow + 60);
+    QVERIFY(lateGone.sent.isEmpty());
+    QVERIFY(lateGone.wake.isEmpty());
+
+    // Last log entry is a passive NotepadAI notice to orchestrator (log only, not deliverable).
+    QVERIFY(!r.log().isEmpty());
+    const AcpTeamRouter::Message &last = r.log().constLast();
+    QVERIFY(last.notice);
+    QVERIFY(last.passive);
+    QCOMPARE(last.from, QStringLiteral("notepadai"));
+    QCOMPARE(last.to, QStringLiteral("orchestrator"));
+    QCOMPARE(last.atMs, kNow + 50);
+    QVERIFY(last.body.contains(QStringLiteral("3")));
+    QVERIFY(!r.hasDeliverable(QStringLiteral("orchestrator")));
+    QVERIFY(!r.takeDelivery(QStringLiteral("orchestrator")));
+
+    // Starting over when nothing is waiting drops 0 and logs without a dropped count.
+    QCOMPARE(r.startOver(kNow + 70), 0);
+    QVERIFY(r.log().constLast().notice);
+    QVERIFY(r.log().constLast().passive);
+    QVERIFY(!r.log().constLast().body.contains(QStringLiteral("dropped")));
+}
+
+void TestAcpTeam::router_startOverThenNewMessagesFlow()
+{
+    AcpTeamRouter r(sampleTeam(/*notifyEvery=*/2));
+    // Old activity: 2 messages since user (triggers loop notice in orchestrator's inbox),
+    // open turn, and queued mail for backend.
+    r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("Old"), kNow);
+    QVERIFY(r.takeDelivery(QStringLiteral("backend")));
+    r.send(QStringLiteral("tester"), QStringLiteral("backend"), QStringLiteral("Queued old"), kNow);
+    QCOMPARE(r.startOver(kNow + 10), 2); // Queued old + loop notice
+
+    // New conversation works normally: delivers without old mail or the startOver notice,
+    // opens a turn, owes auto reply, and counts loop threshold cleanly from 0.
+    const auto out1 = r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("Fresh start"),
+                             kNow + 20);
+    QVERIFY(out1.error.isEmpty());
+    QCOMPARE(out1.wake, QStringList{QStringLiteral("backend")});
+    QVERIFY(out1.sent.isEmpty()); // sinceUser == 1, below notifyEvery == 2
+    QCOMPARE(r.sinceUser(), 1);
+
+    const auto d = r.takeDelivery(QStringLiteral("backend"));
+    QVERIFY(d);
+    QCOMPARE(d->count, 1);
+    QVERIFY(d->display.contains(QStringLiteral("Fresh start")));
+    QVERIFY(!d->display.contains(QStringLiteral("Old")));
+    QVERIFY(!d->display.contains(QStringLiteral("started the team over")));
+    QVERIFY(r.inTurn(QStringLiteral("backend")));
+
+    const auto ended = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Completed,
+                                   QStringLiteral("All done"), kNow + 30);
+    QCOMPARE(ended.sent.size(), 2); // auto reply (msg #2) + loop notice at notifyEvery == 2
+    QVERIFY(ended.sent.at(0).autoReply);
+    QCOMPARE(ended.sent.at(0).to, QStringLiteral("orchestrator"));
+    QCOMPARE(ended.sent.at(0).body, QStringLiteral("All done"));
+    QVERIFY(ended.sent.at(1).notice);
+    QCOMPARE(ended.sent.at(1).to, QStringLiteral("orchestrator"));
+    QVERIFY(!r.inTurn(QStringLiteral("backend")));
+
+    const auto orchDelivery = r.takeDelivery(QStringLiteral("orchestrator"));
+    QVERIFY(orchDelivery);
+    QVERIFY(orchDelivery->display.contains(QStringLiteral("All done")));
+    QVERIFY(!orchDelivery->display.contains(QStringLiteral("started the team over")));
+}
+
+void TestAcpTeam::router_startOverIgnoresPassiveNotes()
+{
+    AcpTeamRouter r(sampleTeam());
+    // A NotepadAI note (e.g. "the user started `backend` over") is no message anyone waits for.
+    r.addNote(QStringLiteral("orchestrator"), QStringLiteral("note"), kNow);
+    QCOMPARE(r.totalPending(), 0);
+    QCOMPARE(r.startOver(kNow + 1), 0);
+    QVERIFY(!r.log().constLast().body.contains(QStringLiteral("dropped")));
+    // One waiting message: singular wording.
+    r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("x"), kNow + 2);
+    QCOMPARE(r.startOver(kNow + 3), 1);
+    QVERIFY2(r.log().constLast().body.contains(QStringLiteral("1 undelivered message was dropped")),
+             qPrintable(r.log().constLast().body));
+}
+
+void TestAcpTeam::wire_agyCallMcpTool()
+{
+    // agy (Antigravity) calls MCP tools through call_mcp_tool {ServerName, ToolName, Arguments}.
+    const QJsonObject agy{{QStringLiteral("ServerName"), QStringLiteral("team")},
+                          {QStringLiteral("ToolName"), QStringLiteral("send_message")},
+                          {QStringLiteral("Arguments"),
+                           QJsonObject{{QStringLiteral("to"), QStringLiteral("orchestrator")},
+                                       {QStringLiteral("body"), QStringLiteral("Done")},
+                                       {QStringLiteral("fresh"), false}}}};
+    QVERIFY(AcpTeamWire::isSendMessageCall(QStringLiteral("call_mcp_tool"), QStringLiteral("MCP Tool send_message"), agy));
+    const QJsonObject args = AcpTeamWire::arguments(agy);
+    QCOMPARE(AcpTeamWire::recipient(args), QStringLiteral("orchestrator"));
+    QCOMPARE(AcpTeamWire::body(args), QStringLiteral("Done"));
+    QVERIFY(!AcpTeamWire::fresh(args));
+
+    // Arguments as a JSON string, camelCase keys, and the server left out.
+    const QJsonObject stringArgs{{QStringLiteral("serverName"), QStringLiteral("team")},
+                                 {QStringLiteral("toolName"), QStringLiteral("send_message")},
+                                 {QStringLiteral("arguments"),
+                                  QStringLiteral("{\"to\":\"tester\",\"body\":\"go\",\"fresh\":true}")}};
+    QVERIFY(AcpTeamWire::isSendMessageCall(QStringLiteral("call_mcp_tool"), QString(), stringArgs));
+    QCOMPARE(AcpTeamWire::recipient(AcpTeamWire::arguments(stringArgs)), QStringLiteral("tester"));
+    QVERIFY(AcpTeamWire::fresh(AcpTeamWire::arguments(stringArgs)));
+    const QJsonObject noServer{{QStringLiteral("ToolName"), QStringLiteral("send_message")},
+                               {QStringLiteral("Arguments"), QJsonObject{{QStringLiteral("to"), QStringLiteral("x")}}}};
+    QVERIFY(AcpTeamWire::isSendMessageCall(QStringLiteral("call_mcp_tool"), QString(), noServer));
+
+    // Not ours: another server's send_message, our server's other tool, a
+    // ToolName on some other tool's input.
+    QVERIFY(!AcpTeamWire::isSendMessageCall(
+        QStringLiteral("call_mcp_tool"), QStringLiteral("MCP Tool send_message"),
+        {{QStringLiteral("ServerName"), QStringLiteral("slack")}, {QStringLiteral("ToolName"), QStringLiteral("send_message")}}));
+    QVERIFY(!AcpTeamWire::isSendMessageCall(
+        QStringLiteral("call_mcp_tool"), QString(),
+        {{QStringLiteral("ServerName"), QStringLiteral("team")}, {QStringLiteral("ToolName"), QStringLiteral("ask")}}));
+    QVERIFY(!AcpTeamWire::isSendMessageCall(QStringLiteral("other_tool"), QString(), noServer));
 }
 
 QTEST_MAIN(TestAcpTeam)

@@ -1146,26 +1146,65 @@ void Registrar::ai()
         });
 
     add(QStringLiteral("ai.restart"),
-        QStringLiteral("Restart a session's agent with a fresh conversation in the same chat slot"), true,
-        {sessionArgSpec(), optional(QStringLiteral("force"), ArgType::Bool, QStringLiteral("restart even while it works"))},
+        QStringLiteral("Restart a session's agent with a fresh conversation in the same chat slot (the chat's new "
+                       "chat, Ctrl+N). On a team run's orchestrator its members start over in new chats too"),
+        true,
+        {sessionArgSpec(), optional(QStringLiteral("force"), ArgType::Bool, QStringLiteral("restart even while it works")),
+         oneOf(QStringLiteral("members"), {QStringLiteral("reset"), QStringLiteral("keep")},
+               QStringLiteral("a team run's orchestrator only: reset = every member with an open session has its "
+                              "turn stopped and starts over in a new chat, and undelivered team messages are "
+                              "dropped (the default when no member is working); keep = the members keep their "
+                              "chats. Required while a member is working"))},
         [w = w, sessionArg, idOf, showSession](const CommandContext &ctx) {
             AiAgentDock *dock = nullptr;
             AcpSessionView *view = sessionArg(ctx, &dock);
             if (!view)
                 return;
             const QString id = idOf(dock, view);
+            AcpAgentManager *agents = w->app->getAiAgentManager();
+            const QStringList running = agents->teamRunningMembers(id);
+            if (!running.isEmpty() && !ctx.has(QStringLiteral("members"))) {
+                ctx.fail(409,
+                         QStringLiteral("team members are working (%1); pass members: reset to stop them and start "
+                                        "them over too, or keep to restart the orchestrator only")
+                             .arg(running.join(QStringLiteral(", "))),
+                         {{QStringLiteral("needs"), QStringLiteral("members")},
+                          {QStringLiteral("working"), QJsonArray::fromStringList(running)}});
+                return;
+            }
             if (dock->isSessionBusy(id) && !ctx.flag(QStringLiteral("force"))) {
                 ctx.fail(409, QStringLiteral("the session is working; pass force: true to restart it"),
                          {{QStringLiteral("needs"), QStringLiteral("force")}});
                 return;
             }
-            const QString newId = w->app->getAiAgentManager()->restartSession(id);
+            const bool resetMembers = ctx.str(QStringLiteral("members")) != QLatin1String("keep");
+            // Members first, while the orchestrator they open next to is alive
+            // (no-op for any session that is no team run's orchestrator).
+            const QStringList reset = agents->teamStartOver(id, resetMembers);
+            // Nothing rolls back: the members already have new chats. Report them either way.
+            QJsonObject partial; // like the success answer: only when some member was reset
+            if (!reset.isEmpty())
+                partial.insert(QStringLiteral("membersReset"), QJsonArray::fromStringList(reset));
+            dock = agents->dockOf(id); // re-fetched: the start over opened and closed sessions
+            if (!dock || !dock->viewFor(id)) {
+                ctx.fail(422, QStringLiteral("the session closed while its team started over"), partial);
+                return;
+            }
+            const QString newId = agents->restartSession(id);
             if (newId.isEmpty()) {
-                ctx.fail(422, QStringLiteral("the session could not restart"));
+                ctx.fail(422, QStringLiteral("the session could not restart"), partial);
+                return;
+            }
+            dock = agents->dockOf(newId);
+            if (!dock) {
+                ctx.fail(422, QStringLiteral("the restarted session has no panel"), partial);
                 return;
             }
             showSession(ctx, dock, newId);
-            ctx.ok(sessionJson(dock, newId, false));
+            QJsonObject result = sessionJson(dock, newId, false);
+            if (!reset.isEmpty())
+                result.insert(QStringLiteral("membersReset"), QJsonArray::fromStringList(reset));
+            ctx.ok(result);
         });
 
     add(QStringLiteral("ai.switchAgent"),

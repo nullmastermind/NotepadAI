@@ -83,6 +83,30 @@ public:
     // The answer for the next close of `sessionId` (Control API `ai.close`).
     void setMembersDecision(const QString &sessionId, bool closeMembers);
 
+    // New chat (GLOSSARY "Teams"): `member`'s session closes (kept in history)
+    // and a new one opens in its place, with the team's start model / effort,
+    // the orchestrator's mode and a new briefing. At once when the member is
+    // idle, else at the end of its turn and that turn's background work. The
+    // same path as send_message `fresh`, without a message.
+    struct NewChatResult
+    {
+        int status = 200; // 400 orchestrator, 404 no run / member, 409 no open session
+        QString error;
+        QString sessionId; // the new session, or the old one while the reset waits
+        bool waiting = false;
+    };
+    NewChatResult newChat(const QString &runId, const QString &member);
+    // New chat on a run's orchestrator (the user's intent only: Ctrl+N,
+    // ai.restart; never Restart after an exit). The members still working
+    // (turn, permission, own background work, owed team turn); empty when
+    // `orchestratorSession` is no live run's orchestrator.
+    QStringList runningMembers(const QString &orchestratorSession) const;
+    // Called just before the orchestrator restarts. `resetMembers`: the
+    // router starts clean (AcpTeamRouter::startOver) and every member with an
+    // open session has its turn cancelled and starts over at once; returns
+    // their names. Otherwise nothing changes (members keep their chats).
+    QStringList startOver(const QString &orchestratorSession, bool resetMembers);
+
 signals:
     // A team message, auto reply or NotepadAI note entered a run's log.
     void messageLogged(const QString &runId, const AcpTeamRouter::Message &message);
@@ -103,6 +127,8 @@ private:
         QHash<QString, QString> sessionOf; // participant -> session id
         QSet<QString> started;              // participants that ever had a session
         QSet<QString> endWaitsForWork;      // team turns ended under background work
+        QSet<QString> resetQueued;          // participants with a queued tryReset
+        QSet<QString> userResets;           // due resets the user asked for (the orchestrator is told)
         QHash<QString, QString> turnError;  // participant -> requestFailed of the turn
         qint64 publishedSerial = 0;
         bool externalWork = false; // last answer the orchestrator's probe gave
@@ -136,7 +162,24 @@ private:
 
     void apply(Run &run, const AcpTeamRouter::Outcome &outcome);
     void deliver(Run &run, const QString &participant);
-    void spawn(Run &run, const QString &participant);
+    // `noteSenders`: tell the senders the member lost its conversation (not
+    // when the orchestrator asked for that with `fresh`).
+    void spawn(Run &run, const QString &participant, bool noteSenders = true);
+    // New chat: resets `participant` now if it is idle (true), else leaves
+    // the reset due for its next idle point. scheduleReset tries on the next
+    // event-loop pass (never from inside the session's own call stack).
+    bool tryReset(Run &run, const QString &participant);
+    // Closes `participant`'s session and opens a new one; no waiting.
+    bool resetNow(Run &run, const QString &participant);
+    // Why `participant` could not open a new session now (empty = it can).
+    QString spawnBlocker(const Run &run, const QString &participant) const;
+    // Its session is working or holds something of the user's (unsent or
+    // queued prompt, permission, form). `countWaiting` adds team messages
+    // waiting for it and a running goal (what the start-over dialog names).
+    bool memberBusy(const Run &run, const QString &participant, bool countWaiting) const;
+    // A participant's session went: its per-session state and any reset due.
+    void forgetSession(Run &run, const QString &participant);
+    void scheduleReset(const QString &runId, const QString &participant);
     void publish(Run &run);
     void refreshExternalWork(Run &run);
     bool membersWorking(const Run &run) const;

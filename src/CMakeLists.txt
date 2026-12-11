@@ -48,6 +48,7 @@ qt_add_executable(NotepadAI
 	AcpTeamRegistry.h
 	AcpTeamRouter.h
 	AcpTeamWire.h
+	McpToolCallShape.h
 	ComposerMention.h
 	AcpModelCatalog.h
 	TeamMcp.h

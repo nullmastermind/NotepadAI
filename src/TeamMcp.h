@@ -15,8 +15,10 @@
 #include <QString>
 #include <QStringList>
 
-// The `team` MCP server with one tool, `send_message {to, body}` (ADR 0008).
-// It only checks `to` against the roster it was started with and returns:
+// The `team` MCP server with one tool, `send_message {to, body, fresh}` (ADR
+// 0008; `fresh` only for the orchestrator, never to itself or the
+// orchestrator). It only checks the call against the roster it was started
+// with and returns:
 // NotepadAI reads the completed call from the sender's session and delivers
 // the message, so the call never blocks and needs no way back to the app.
 //

@@ -111,6 +111,11 @@ public:
     // message in this session.
     void markSessionUnattended(const QString &sessionId);
     QString sessionIdAt(int index) const;
+    // `sessionId`'s chat is the page on screen in this dock (not a team
+    // member's "not started" page).
+    bool showsSession(const QString &sessionId) const;
+    // Drops the session's "new messages" mark (a freshly opened empty chat).
+    void clearActivity(const QString &sessionId);
     // Drag-to-reorder from the session strip: session numbers are positions.
     // The open session stays open; false for a no-op or out-of-range move.
     bool moveSlot(int from, int to);
@@ -220,6 +225,7 @@ private slots:
     void onAgentExited(int exitCode, QProcess::ExitStatus status);
     void onRetryFromView();
     void onRestartFromView();
+    void onRestartAfterFailure();
     void onProcessingChanged(bool processing);
     // Background tasks / Monitor watches started or ended, or a session started
     // or stopped waiting on the user: repaint the marks.
