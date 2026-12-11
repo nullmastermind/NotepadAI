@@ -22,8 +22,11 @@
 #include <QDialog>
 #include <QPoint>
 
+#include <functional>
+
 #include "AcpAgentDefinition.h"
 
+class AcpAgentManager;
 class AcpAgentRegistry;
 class AcpTeamRegistry;
 class ApplicationSettings;
@@ -46,7 +49,11 @@ public:
     ~AcpAgentSettingsDialog() override;
 
     // Adds the Teams tab (after Agents) editing `teams`.
-    void addTeamsPage(AcpTeamRegistry *teams);
+    // `models` backs the Teams tab's Fetch models (null: the button is hidden).
+    void addTeamsPage(AcpTeamRegistry *teams, AcpAgentManager *models);
+    // Open Terminal (button and context menu): opens a terminal with the
+    // selected agent's environment variables. Hidden until set.
+    void setOpenTerminalHandler(std::function<void(const QString &agentId)> handler);
 
 protected:
     void changeEvent(QEvent *event) override;
@@ -61,6 +68,7 @@ private slots:
     void onAgentRowsMoved(int start, int destinationRow);
     void onAgentContextMenu(const QPoint &pos);
     void onSelectionChanged();
+    void onOpenTerminal();
     void onDefaultAgentIndexChanged(int index);
     void onAutoApproveIndexChanged(int index);
     void onGoalAgentChanged(int index);
@@ -90,6 +98,7 @@ private:
     ApplicationSettings *m_appSettings = nullptr;
 
     bool m_ready = false;
+    std::function<void(const QString &agentId)> m_openTerminal;
 
     // Goal section widgets
     QWidget *m_goalPage = nullptr;

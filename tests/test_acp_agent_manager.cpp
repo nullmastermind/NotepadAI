@@ -16,6 +16,7 @@
 #include <QPointer>
 #include <QSettings>
 #include <QSignalSpy>
+#include <QTabBar>
 #include <QTemporaryDir>
 #include <QThread>
 
@@ -26,7 +27,9 @@
 #include "AcpAgentRegistry.h"
 #include "AcpHistoryStore.h"
 #include "AcpSessionModel.h"
+#include "AcpSessionView.h"
 #include "AiAgentDock.h"
+#include "AiDockSessionStrip.h"
 #include "ApplicationSettings.h"
 #include "DataPaths.h"
 
@@ -339,7 +342,12 @@ void TestAcpAgentManager::teamSession_mcpHookOptionsAndLifecycleSignals()
 
     AcpAgentManager::OpenOptions member;
     member.sessionName = QStringLiteral("backend");
-    member.team = {QStringLiteral("run-1"), QStringLiteral("backend"), QJsonObject{{QStringLiteral("name"), "T"}}, true};
+    const QJsonObject teamJson{
+        {QStringLiteral("name"), "T"},
+        {QStringLiteral("members"),
+         QJsonArray{QJsonObject{{QStringLiteral("name"), "qa"}, {QStringLiteral("job"), "Tests"}},
+                    QJsonObject{{QStringLiteral("name"), "backend"}}}}};
+    member.team = {QStringLiteral("run-1"), QStringLiteral("backend"), teamJson, true};
     AiAgentDock *dock = manager.openAgent(def.id, workDir.path(), false, nullptr, false, &member);
     QVERIFY(dock);
     QCOMPARE(attached.count(), 1);
@@ -353,7 +361,37 @@ void TestAcpAgentManager::teamSession_mcpHookOptionsAndLifecycleSignals()
     orchestrator.team = {QStringLiteral("run-1"), QStringLiteral("orchestrator"), QJsonObject(), false};
     manager.openAgent(def.id, workDir.path(), false, nullptr, true, &orchestrator);
     QCOMPARE(attached.count(), 2);
-    const QStringList orchestratorServers = serverNames(attached.at(1).at(0).toString());
+    const QString orchestratorId = attached.at(1).at(0).toString();
+    // A team run lives in the project's panel as ONE session number; its
+    // participants are named tabs above while that number is open.
+    QCOMPARE(manager.dockOf(orchestratorId), dock);
+    AiDockSessionStrip *strip = nullptr;
+    QTRY_VERIFY((strip = dock->findChild<AiDockSessionStrip *>()) != nullptr);
+    QTRY_COMPARE(strip->slotCount(), 1);
+    QVERIFY(!dock->windowTitle().endsWith(QLatin1Char(':'))); // one number, no colon
+    // Named tabs: orchestrator first, then the roster's order; qa has not started.
+    auto *teamTabs = dock->findChild<QTabBar *>(QStringLiteral("nn_aiTeamTabs"));
+    QVERIFY(teamTabs);
+    auto tabTexts = [teamTabs] {
+        QStringList texts;
+        for (int i = 0; i < teamTabs->count(); ++i)
+            texts.append(teamTabs->tabText(i));
+        return texts;
+    };
+    QTRY_COMPARE(tabTexts(), (QStringList{QStringLiteral("Orchestrator"), QStringLiteral("qa"),
+                                          QStringLiteral("backend")}));
+    QVERIFY(teamTabs->tabToolTip(1).contains(QStringLiteral("Not started")));
+    // "@" offers everyone else in the run, roster order, with their job.
+    auto mentionNames = [dock](const QString &sessionId) {
+        QStringList names;
+        for (const AcpSessionView::MentionCandidate &c : dock->viewFor(sessionId)->mentionCandidates())
+            names.append(c.name);
+        return names;
+    };
+    QCOMPARE(mentionNames(orchestratorId), (QStringList{QStringLiteral("qa"), QStringLiteral("backend")}));
+    QCOMPARE(mentionNames(memberId), (QStringList{QStringLiteral("orchestrator"), QStringLiteral("qa")}));
+    QCOMPARE(dock->viewFor(memberId)->mentionCandidates().at(1).detail, QStringLiteral("Tests"));
+    const QStringList orchestratorServers = serverNames(orchestratorId);
     QVERIFY(orchestratorServers.contains(QStringLiteral("team")));
     QCOMPARE(orchestratorServers.size(), 2); // + grill_me
 
@@ -371,9 +409,26 @@ void TestAcpAgentManager::teamSession_mcpHookOptionsAndLifecycleSignals()
     QCOMPARE(manager.modelFor(restarted)->sessionName(), QStringLiteral("backend"));
     QCOMPARE(serverNames(restarted), QStringList{QStringLiteral("team")});
 
-    // A plain session gets only grill_me.
-    manager.openAgent(def.id, workDir.path());
-    QCOMPARE(serverNames(attached.last().at(0).toString()).size(), 1);
+    // A plain session gets only grill_me, in the same panel, as number 2;
+    // it has no team tabs and no "@" list.
+    AiAgentDock *plainDock = manager.openAgent(def.id, workDir.path());
+    const QString plainId = attached.last().at(0).toString();
+    QCOMPARE(serverNames(plainId).size(), 1);
+    QCOMPARE(plainDock, dock);
+    QTRY_COMPARE(strip->slotCount(), 2);
+    QCOMPARE(strip->currentIndex(), 1);
+    QVERIFY(dock->windowTitle().endsWith(QLatin1Char(':')));
+    QVERIFY(teamTabs->isHidden());
+    QVERIFY(dock->viewFor(plainId)->mentionCandidates().isEmpty());
+    // Number 1 opens the team where it was left: the orchestrator.
+    emit strip->activated(0);
+    QCOMPARE(dock->sessionIdAt(dock->currentIndex()), orchestratorId);
+    QVERIFY(!teamTabs->isHidden());
+    // Another run of a team is another number in the same panel.
+    AcpAgentManager::OpenOptions otherRun;
+    otherRun.team = {QStringLiteral("run-2"), QStringLiteral("orchestrator"), QJsonObject(), false};
+    QCOMPARE(manager.openAgent(def.id, workDir.path(), false, nullptr, true, &otherRun), dock);
+    QTRY_COMPARE(strip->slotCount(), 3);
 
     // Closing asks the hook-holders first, and says so.
     manager.setBeforeCloseHook([](const QString &, QWidget *) { return false; });

@@ -23,6 +23,7 @@
 #include "docks/AiAgentDock.h"
 #include "widgets/AcpSessionView.h"
 
+#include <QDir>
 #include <QJsonArray>
 
 namespace control::commands {
@@ -35,11 +36,15 @@ QJsonObject teamJson(const AcpTeam::Definition &team, const QString &problem)
     for (const AcpTeam::Member &m : team.members) {
         members.append(QJsonObject{{QStringLiteral("name"), m.name},
                                    {QStringLiteral("agent"), m.agentId},
-                                   {QStringLiteral("job"), m.job}});
+                                   {QStringLiteral("job"), m.job},
+                                   {QStringLiteral("model"), m.model},
+                                   {QStringLiteral("effort"), m.effort}});
     }
     QJsonObject o{{QStringLiteral("id"), team.id},
                   {QStringLiteral("name"), team.name},
                   {QStringLiteral("orchestratorAgent"), team.orchestratorAgentId},
+                  {QStringLiteral("orchestratorModel"), team.orchestratorModel},
+                  {QStringLiteral("orchestratorEffort"), team.orchestratorEffort},
                   {QStringLiteral("instructions"), team.instructions},
                   {QStringLiteral("notifyEvery"), team.notifyEvery},
                   {QStringLiteral("members"), members},
@@ -49,11 +54,11 @@ QJsonObject teamJson(const AcpTeam::Definition &team, const QString &problem)
     return o;
 }
 
-// `members` argument: [{name, agent, job}].
+// `members` argument: [{name, agent, job, model?, effort?}].
 QString membersFromArg(const QJsonArray &array, QVector<AcpTeam::Member> *out)
 {
     out->clear();
-    for (const QJsonValue &v : array) {
+    for (const auto &v : array) {
         if (!v.isObject())
             return QStringLiteral("each member is an object {name, agent, job}");
         const QJsonObject o = v.toObject();
@@ -61,6 +66,8 @@ QString membersFromArg(const QJsonArray &array, QVector<AcpTeam::Member> *out)
         m.name = o.value(QStringLiteral("name")).toString().trimmed();
         m.agentId = o.value(QStringLiteral("agent")).toString().trimmed();
         m.job = o.value(QStringLiteral("job")).toString();
+        m.model = o.value(QStringLiteral("model")).toString().trimmed();
+        m.effort = o.value(QStringLiteral("effort")).toString().trimmed();
         out->append(m);
     }
     return QString();
@@ -95,6 +102,10 @@ void Registrar::aiTeams()
             team->name = ctx.str(QStringLiteral("name")).trimmed();
         if (ctx.has(QStringLiteral("orchestratorAgent")))
             team->orchestratorAgentId = ctx.str(QStringLiteral("orchestratorAgent")).trimmed();
+        if (ctx.has(QStringLiteral("orchestratorModel")))
+            team->orchestratorModel = ctx.str(QStringLiteral("orchestratorModel")).trimmed();
+        if (ctx.has(QStringLiteral("orchestratorEffort")))
+            team->orchestratorEffort = ctx.str(QStringLiteral("orchestratorEffort")).trimmed();
         if (ctx.has(QStringLiteral("instructions")))
             team->instructions = ctx.str(QStringLiteral("instructions"));
         if (ctx.has(QStringLiteral("notifyEvery")))
@@ -129,14 +140,20 @@ void Registrar::aiTeams()
             field(QStringLiteral("name"), ArgType::String, QStringLiteral("team name, unique")),
             field(QStringLiteral("orchestratorAgent"), ArgType::String,
                   QStringLiteral("agent id (ai.agents) that runs the orchestrator, the session the user talks to")),
+            field(QStringLiteral("orchestratorModel"), ArgType::String,
+                  QStringLiteral("model id (ai.agentModels) the orchestrator starts on; empty = the agent's default")),
+            field(QStringLiteral("orchestratorEffort"), ArgType::String,
+                  QStringLiteral("effort id (ai.agentModels) the orchestrator starts on; empty = the agent's default")),
             field(QStringLiteral("instructions"), ArgType::String,
                   QStringLiteral("how the team works; the orchestrator's briefing")),
             field(QStringLiteral("notifyEvery"), ArgType::Int,
                   QStringLiteral("the orchestrator gets a loop notice every this many team messages since the user "
                                  "last typed; 0 = off (default 100)")),
             field(QStringLiteral("members"), ArgType::Array,
-                  QStringLiteral("[{name, agent, job}]: name a-z 0-9 _ - (max 32; not orchestrator, user or "
-                                 "notepadai), agent id from ai.agents, job what it does; replaces the list")),
+                  QStringLiteral("[{name, agent, job, model, effort}]: name a-z 0-9 _ - (max 32; not orchestrator, "
+                                 "user or notepadai), agent id from ai.agents, job what it does (may span lines), "
+                                 "model / effort ids from ai.agentModels (optional; empty = the agent's default); "
+                                 "a member starts in the orchestrator's permission mode; replaces the list")),
         };
     };
 
@@ -150,6 +167,38 @@ void Registrar::aiTeams()
             for (const AcpTeam::Definition &t : teams->registry()->teams())
                 list.append(teamJson(t, teams->startBlocker(t.id)));
             ctx.ok({{QStringLiteral("teams"), list}});
+        });
+
+    add(QStringLiteral("ai.agentModels"),
+        QStringLiteral("The models and effort levels an agent offers a new session (Teams tab > Fetch models): "
+                       "starts the agent briefly with no session of yours, unless already fetched"),
+        false,
+        {required(QStringLiteral("agent"), ArgType::String, QStringLiteral("agent id from ai.agents")),
+         optional(QStringLiteral("refresh"), ArgType::Bool, QStringLiteral("fetch again even when already fetched"))},
+        [w = w](const CommandContext &ctx) {
+            AcpAgentManager *agents = w->app->getAiAgentManager();
+            if (!agents) {
+                ctx.fail(409, QStringLiteral("AI agents are not available"));
+                return;
+            }
+            const QString agentId = ctx.str(QStringLiteral("agent"));
+            if (!agents->registry() || agents->registry()->agent(agentId).id.isEmpty()) {
+                ctx.fail(404, QStringLiteral("no agent '%1'; ai.agents lists them").arg(agentId));
+                return;
+            }
+            if (!ctx.flag(QStringLiteral("refresh"))) {
+                if (const auto cached = agents->cachedModelCatalog(agentId)) {
+                    ctx.ok(AcpModelCatalog::toJson(*cached));
+                    return;
+                }
+            }
+            agents->fetchModelCatalog(agentId, QDir::homePath(), w,
+                                      [ctx](const AcpModelCatalog::Catalog &catalog, const QString &error) {
+                                          if (!error.isEmpty())
+                                              ctx.fail(422, error);
+                                          else
+                                              ctx.ok(AcpModelCatalog::toJson(catalog));
+                                      });
         });
 
     add(QStringLiteral("ai.addTeam"), QStringLiteral("Add a team: an orchestrator and members (AI > Agents... > Teams > Add)"),
@@ -302,7 +351,7 @@ void Registrar::aiTeams()
         return o;
     };
     auto runArg = [](const CommandContext &ctx, AcpTeamManager *teams) {
-        const QString run = ctx.str(QStringLiteral("run"));
+        QString run = ctx.str(QStringLiteral("run"));
         if (!teams->router(run)) {
             ctx.fail(404, QStringLiteral("no team run '%1'; ai.teamRuns lists them").arg(run));
             return QString();

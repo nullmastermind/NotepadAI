@@ -14,7 +14,7 @@ namespace AcpCatchUp {
 
 namespace {
 
-const QString kKind = QStringLiteral("sessionUpdate");
+constexpr QLatin1String kKind("sessionUpdate");
 
 bool isFinal(const QString &status)
 {

@@ -20,6 +20,8 @@
 #define AI_AGENT_DOCK_H
 
 #include <QDockWidget>
+#include <QHash>
+#include <QJsonObject>
 #include <QPointer>
 #include <QProcess>
 #include <QRgb>
@@ -44,6 +46,8 @@ struct SendWithGoalResult;
 class GoalAgent;
 class QCloseEvent;
 class QHBoxLayout;
+class QIcon;
+class QLabel;
 class QStackedWidget;
 class QTabBar;
 class QWidget;
@@ -284,6 +288,45 @@ private:
     void hideLocalTabBar();
     void notifySiblingsRefreshStrip();
     void refreshActivityIcon();
+    // One number of the session strip: an ordinary session, or every session
+    // of a team run (GLOSSARY "Team run"), which then shows a tab per
+    // participant on top (orchestrator first, then the roster; a member not
+    // started yet is a dimmed tab that says so).
+    struct StripEntry
+    {
+        QString runId;              // empty: an ordinary session
+        QVector<int> slotIndexes;   // ascending
+    };
+    static QString slotRunId(const Slot &slot);
+    QVector<StripEntry> stripEntries() const;
+    static int entryIndexOfSlot(const QVector<StripEntry> &entries, int slot);
+    int orchestratorSlot(const StripEntry &entry) const;
+    // The session an entry opens: the team member last looked at, else the orchestrator.
+    int entrySlot(const StripEntry &entry) const;
+    // The session closing an entry closes: a team's orchestrator.
+    int entryCloseSlot(const StripEntry &entry) const;
+    void activateEntry(int entry);
+    void closeEntry(int entry);
+    bool moveEntry(int from, int to);
+    // The participant a slot runs (team info, else its session name).
+    QString slotParticipant(const Slot &slot) const;
+    // "@" lists for every session of a team run (everyone else in its run).
+    void refreshMentionCandidates();
+    // Rebuild or update the participant tabs of the team run on screen (names,
+    // agent icons with a working / waiting dot, the open one); hidden otherwise.
+    void refreshTeamTabs();
+    void onTeamTabChosen(int tab);
+    // A click on a tab of this panel: keyboard focus to the session's chat input.
+    void focusCurrentComposer();
+    void onHostTabClicked(int index);
+    // The page for a member of the run on screen that has not started yet.
+    void showNotStarted(const QString &participant);
+    // The team snapshot a run's sessions carry (empty if none does).
+    QJsonObject teamOfRun(const QString &runId) const;
+    // The agent's icon with the session's mark as a dot in its corner.
+    QIcon teamTabIcon(const AcpAgentDefinition &agent, ProjectMark mark) const;
+    // Cancel running prompts and close every session, then the panel.
+    void closeAllSlots();
     QTabBar *hostTabBar(int *tabIndex) const;
 
     QString m_workingDirectory;
@@ -304,7 +347,24 @@ private:
 
     QWidget *m_header = nullptr;
     QHBoxLayout *m_headerLayout = nullptr;
+    // m_stack (the session views) or m_notStartedPage (a team member not started yet).
+    QStackedWidget *m_pages = nullptr;
     QStackedWidget *m_stack = nullptr;
+
+    QTabBar *m_teamTabs = nullptr;
+    // The run the tabs show, and what each tab shows: a participant and its
+    // slot (-1 = not started).
+    QString m_teamTabRun;
+    QStringList m_teamTabParticipants;
+    QVector<int> m_teamTabSlots;
+    QHash<QString, QString> m_runShown; // run id -> the session last shown in it
+    // What the "@" lists were built from (per slot): rebuilt when it changes.
+    QStringList m_mentionParticipants;
+    QStringList m_mentionRuns;
+    QVector<AcpSessionView *> m_mentionViews;
+    QWidget *m_notStartedPage = nullptr;
+    QLabel *m_notStartedText = nullptr;
+    QString m_notStartedFor; // the not-started member on screen, else empty
     QTabBar *m_localTabBar = nullptr;
     QPointer<AiDockSessionStrip> m_strip;
     AiDockTitleBar *m_titleBar = nullptr; // owned via setTitleBarWidget

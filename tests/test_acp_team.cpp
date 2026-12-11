@@ -18,10 +18,12 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 
+#include "AcpModelCatalog.h"
 #include "AcpTeam.h"
 #include "AcpTeamRegistry.h"
 #include "AcpTeamRouter.h"
 #include "AcpTeamWire.h"
+#include "ComposerMention.h"
 #include "ApplicationSettings.h"
 #include "TeamMcp.h"
 
@@ -73,10 +75,18 @@ private slots:
     void init();
 
     void definition_roundTripsJson();
+    void definition_modelAndEffort();
+    void modelCatalog_fromSession();
     void validate_acceptsSampleTeam();
     void validate_rejectsBadMembers_data();
     void validate_rejectsBadMembers();
     void validate_checksAgents();
+    void normalizeMemberName_data();
+    void normalizeMemberName();
+    void mention_tokenAt_data();
+    void mention_tokenAt();
+    void mention_mentioned();
+    void mention_note();
 
     void registry_addUpdateRemovePersist();
     void registry_cloneAndMove();
@@ -99,6 +109,7 @@ private slots:
     void router_loopNoticeOffAndUserReset();
     void router_refusesBadSends();
     void router_preambles();
+    void router_preamblesKeepMultiLineJobs();
     void router_summary();
 
 private:
@@ -143,6 +154,67 @@ void TestAcpTeam::definition_roundTripsJson()
     QCOMPARE(AcpTeam::fromJson(o).notifyEvery, AcpTeam::kDefaultNotifyEvery);
 }
 
+void TestAcpTeam::definition_modelAndEffort()
+{
+    AcpTeam::Definition team = sampleTeam();
+    team.orchestratorModel = QStringLiteral("opus");
+    team.orchestratorEffort = QStringLiteral("high");
+    team.members[1].model = QStringLiteral("sonnet");
+    const QJsonObject o = AcpTeam::toJson(team);
+    // Empty choices are not written: an older build reads the team unchanged.
+    const QJsonArray members = o.value(QStringLiteral("members")).toArray();
+    QVERIFY(!members.at(0).toObject().contains(QStringLiteral("model")));
+    QVERIFY(!members.at(1).toObject().contains(QStringLiteral("effort")));
+    const AcpTeam::Definition back = AcpTeam::fromJson(o);
+    QCOMPARE(back.orchestratorModel, QStringLiteral("opus"));
+    QCOMPARE(back.orchestratorEffort, QStringLiteral("high"));
+    QCOMPARE(back.members.at(1).model, QStringLiteral("sonnet"));
+    QVERIFY(back.members.at(1).effort.isEmpty());
+    QCOMPARE(AcpTeam::modelOf(back, QStringLiteral("orchestrator")), QStringLiteral("opus"));
+    QCOMPARE(AcpTeam::effortOf(back, QStringLiteral("orchestrator")), QStringLiteral("high"));
+    QCOMPARE(AcpTeam::modelOf(back, QStringLiteral("tester")), QStringLiteral("sonnet"));
+    QVERIFY(AcpTeam::modelOf(back, QStringLiteral("backend")).isEmpty());
+    QVERIFY(AcpTeam::modelOf(back, QStringLiteral("nobody")).isEmpty());
+}
+
+void TestAcpTeam::modelCatalog_fromSession()
+{
+    using AcpProtocol::AcpConfigOption;
+    const QList<AcpProtocol::AcpModelInfo> models{{QStringLiteral("m1"), QStringLiteral("Model one"), {}},
+                                                  {QStringLiteral("m2"), QString(), {}}};
+    AcpConfigOption effort;
+    effort.id = QStringLiteral("effort");
+    effort.category = QStringLiteral("thought_level");
+    effort.currentValue = QStringLiteral("medium");
+    effort.options = {{QStringLiteral("low"), QStringLiteral("Low")}, {QStringLiteral("medium"), QString()}};
+
+    // No model config option: the ACP model list.
+    AcpModelCatalog::Catalog c = AcpModelCatalog::fromSession(models, QStringLiteral("m2"), {effort});
+    QCOMPARE(c.models.size(), 2);
+    QCOMPARE(c.models.at(0).name, QStringLiteral("Model one"));
+    QCOMPARE(c.models.at(1).name, QStringLiteral("m2")); // no name: its id
+    QCOMPARE(c.currentModel, QStringLiteral("m2"));
+    QCOMPARE(c.efforts.size(), 2);
+    QCOMPARE(c.efforts.at(1).name, QStringLiteral("medium"));
+    QCOMPARE(c.currentEffort, QStringLiteral("medium"));
+
+    // A model config option wins over the list.
+    AcpConfigOption model;
+    model.id = QStringLiteral("model");
+    model.category = QStringLiteral("model");
+    model.currentValue = QStringLiteral("opus");
+    model.options = {{QStringLiteral("opus"), QStringLiteral("Opus")}, {QStringLiteral("sonnet"), QStringLiteral("Sonnet")}};
+    c = AcpModelCatalog::fromSession(models, QStringLiteral("m2"), {model, effort});
+    QCOMPARE(c.models.size(), 2);
+    QCOMPARE(c.models.at(1).value, QStringLiteral("sonnet"));
+    QCOMPARE(c.currentModel, QStringLiteral("opus"));
+
+    QVERIFY(AcpModelCatalog::fromSession({}, QString(), {}).isEmpty());
+    const QJsonObject json = AcpModelCatalog::toJson(c);
+    QCOMPARE(json.value(QStringLiteral("defaultModel")).toString(), QStringLiteral("opus"));
+    QCOMPARE(json.value(QStringLiteral("efforts")).toArray().size(), 2);
+}
+
 void TestAcpTeam::validate_acceptsSampleTeam()
 {
     QVERIFY(AcpTeam::validate(sampleTeam()).isEmpty());
@@ -170,6 +242,81 @@ void TestAcpTeam::validate_rejectsBadMembers()
     AcpTeam::Definition team = sampleTeam();
     team.members.append({name, job, QStringLiteral("agent:cc")});
     QVERIFY(!AcpTeam::validate(team).isEmpty());
+}
+
+void TestAcpTeam::normalizeMemberName_data()
+{
+    QTest::addColumn<QString>("typed");
+    QTest::addColumn<QString>("expected");
+    QTest::newRow("already valid") << QStringLiteral("back_end-2") << QStringLiteral("back_end-2");
+    QTest::newRow("uppercase") << QStringLiteral("Tester") << QStringLiteral("tester");
+    QTest::newRow("spaces") << QStringLiteral("Code Reviewer") << QStringLiteral("code-reviewer");
+    QTest::newRow("accents") << QStringLiteral("Lập trình viên") << QStringLiteral("lap-trinh-vien");
+    QTest::newRow("d with stroke") << QStringLiteral("Đội") << QStringLiteral("doi");
+    QTest::newRow("punctuation dropped") << QStringLiteral("q.a!") << QStringLiteral("qa");
+    QTest::newRow("trailing space kept while typing") << QStringLiteral("code ") << QStringLiteral("code-");
+    QTest::newRow("capped") << QString(40, QLatin1Char('a')) << QString(AcpTeam::kMaxNameLength, QLatin1Char('a'));
+}
+
+void TestAcpTeam::normalizeMemberName()
+{
+    QFETCH(QString, typed);
+    QFETCH(QString, expected);
+    QCOMPARE(AcpTeam::normalizeMemberName(typed), expected);
+    QVERIFY(expected.isEmpty() || AcpTeam::isValidMemberName(expected));
+}
+
+void TestAcpTeam::mention_tokenAt_data()
+{
+    QTest::addColumn<QString>("text");
+    QTest::addColumn<int>("cursor");
+    QTest::addColumn<int>("at"); // -1: no mention being typed
+    QTest::addColumn<QString>("prefix");
+    QTest::newRow("bare at") << QStringLiteral("@") << 1 << 0 << QString();
+    QTest::newRow("typing a name") << QStringLiteral("ask @de") << 7 << 4 << QStringLiteral("de");
+    QTest::newRow("cursor inside the name") << QStringLiteral("@dev later") << 3 << 0 << QStringLiteral("de");
+    QTest::newRow("after a newline") << QStringLiteral("hi\n@q") << 5 << 3 << QStringLiteral("q");
+    QTest::newRow("after a command") << QStringLiteral("/review @b") << 10 << 8 << QStringLiteral("b");
+    QTest::newRow("after punctuation") << QStringLiteral("(@qa") << 4 << 1 << QStringLiteral("qa");
+    QTest::newRow("email is no mention") << QStringLiteral("me@home") << 7 << -1 << QString();
+    QTest::newRow("dotted is no mention") << QStringLiteral("x.@a") << 4 << -1 << QString();
+    QTest::newRow("double at") << QStringLiteral("@@a") << 3 << -1 << QString();
+    QTest::newRow("space ends it") << QStringLiteral("@dev ") << 5 << -1 << QString();
+    QTest::newRow("cursor at start") << QStringLiteral("@dev") << 0 << -1 << QString();
+}
+
+void TestAcpTeam::mention_tokenAt()
+{
+    QFETCH(QString, text);
+    QFETCH(int, cursor);
+    QFETCH(int, at);
+    QFETCH(QString, prefix);
+    const std::optional<ComposerMention::Token> token = ComposerMention::tokenAt(text, cursor);
+    QCOMPARE(token.has_value(), at >= 0);
+    if (token) {
+        QCOMPARE(token->at, static_cast<qsizetype>(at));
+        QCOMPARE(token->prefix, prefix);
+    }
+}
+
+void TestAcpTeam::mention_mentioned()
+{
+    const QStringList names{QStringLiteral("orchestrator"), QStringLiteral("dev"), QStringLiteral("qa")};
+    // Whole names only, case-insensitive, each once, in order of first mention.
+    QCOMPARE(ComposerMention::mentioned(QStringLiteral("@QA and @dev, then @qa again; @developer, a@dev.io"), names),
+             (QStringList{QStringLiteral("qa"), QStringLiteral("dev")}));
+    QVERIFY(ComposerMention::mentioned(QStringLiteral("no mentions @ all"), names).isEmpty());
+    QVERIFY(ComposerMention::mentioned(QStringLiteral("@dev"), {}).isEmpty());
+}
+
+void TestAcpTeam::mention_note()
+{
+    QVERIFY(AcpTeam::mentionNote({}).isEmpty());
+    const QString one = AcpTeam::mentionNote({QStringLiteral("dev")});
+    QVERIFY(one.startsWith(QStringLiteral("[NotepadAI note, not part of the request] @dev is in your team")));
+    QVERIFY(one.contains(QStringLiteral("send_message")));
+    QVERIFY(AcpTeam::mentionNote({QStringLiteral("dev"), QStringLiteral("qa")})
+                .contains(QStringLiteral("@dev, @qa are in your team")));
 }
 
 void TestAcpTeam::validate_checksAgents()
@@ -515,6 +662,21 @@ void TestAcpTeam::router_preambles()
     QVERIFY(!member.contains(QStringLiteral("- `tester`:")));
     QVERIFY(!member.contains(QStringLiteral("Ship small changes."))); // the orchestrator's briefing
     QVERIFY(member.contains(QStringLiteral("never talk to the user")));
+}
+
+void TestAcpTeam::router_preamblesKeepMultiLineJobs()
+{
+    AcpTeam::Definition team = sampleTeam();
+    team.members[0].job = QStringLiteral("Writes the server code.\n- owns /api\n\n- reviews SQL  \n");
+    const QString orch = AcpTeamRouter::orchestratorPreamble(team);
+    QVERIFY2(orch.contains(QStringLiteral("- `backend`: Writes the server code.\n  - owns /api\n  - reviews SQL\n- `tester`:")),
+             qPrintable(orch));
+    const QString self = AcpTeamRouter::memberPreamble(team, QStringLiteral("backend"));
+    QVERIFY2(self.contains(QStringLiteral("Your job:\nWrites the server code.\n- owns /api\n- reviews SQL\n\n")),
+             qPrintable(self));
+    // A one-line job stays on the "Your job:" line.
+    QVERIFY(AcpTeamRouter::memberPreamble(team, QStringLiteral("tester"))
+                .contains(QStringLiteral("Your job: Writes and runs tests")));
 }
 
 void TestAcpTeam::router_summary()

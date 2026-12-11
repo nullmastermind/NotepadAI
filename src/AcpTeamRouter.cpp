@@ -18,8 +18,8 @@
 
 namespace {
 
-const QString kOrchestrator = QString::fromLatin1(AcpTeam::kOrchestrator);
-const QString kNotepadAi = QString::fromLatin1(AcpTeam::kNotepadAi);
+constexpr QLatin1String kOrchestrator(AcpTeam::kOrchestrator);
+constexpr QLatin1String kNotepadAi(AcpTeam::kNotepadAi);
 
 QString header(const AcpTeamRouter::Message &m)
 {
@@ -58,9 +58,35 @@ QString rules(bool orchestrator)
     return text;
 }
 
+// A job's non-empty lines, each trimmed (a job can span lines).
+QStringList jobLines(const QString &job)
+{
+    QStringList lines;
+    for (const QStringView line : QStringView(job).split(QLatin1Char('\n'))) {
+        const QStringView t = line.trimmed();
+        if (!t.isEmpty())
+            lines.append(t.toString());
+    }
+    return lines;
+}
+
+// "- `name`: first line", later lines indented under it.
 QString jobLine(const QString &name, const QString &job)
 {
-    return QStringLiteral("- `%1`: %2\n").arg(name, job.simplified());
+    const QStringList lines = jobLines(job);
+    QString text = QStringLiteral("- `%1`: %2\n").arg(name, lines.value(0));
+    for (qsizetype i = 1; i < lines.size(); ++i)
+        text += QStringLiteral("  ") + lines.at(i) + QLatin1Char('\n');
+    return text;
+}
+
+// "Your job: x" for one line, else the lines under "Your job:".
+QString ownJob(const QString &job)
+{
+    const QStringList lines = jobLines(job);
+    if (lines.size() <= 1)
+        return QStringLiteral("Your job: %1\n\n").arg(lines.value(0));
+    return QStringLiteral("Your job:\n") + lines.join(QLatin1Char('\n')) + QStringLiteral("\n\n");
 }
 
 } // namespace
@@ -349,9 +375,10 @@ QString AcpTeamRouter::memberPreamble(const AcpTeam::Definition &team, const QSt
 {
     const AcpTeam::Member *self = AcpTeam::member(team, name);
     QString text = QStringLiteral("[NotepadAI team briefing, not part of the request]\n"
-                                  "You are `%1`, a member of the team \"%2\". Your job: %3\n\n"
-                                  "The team:\n")
-                       .arg(name, team.name.simplified(), self ? self->job.simplified() : QString());
+                                  "You are `%1`, a member of the team \"%2\". ")
+                       .arg(name, team.name.simplified());
+    text += ownJob(self ? self->job : QString());
+    text += QStringLiteral("The team:\n");
     text += jobLine(kOrchestrator, QStringLiteral("hands out the work and talks to the user"));
     for (const AcpTeam::Member &m : team.members) {
         if (m.name != name)

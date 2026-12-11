@@ -12,6 +12,8 @@
 
 #include "Registrar.h"
 
+#include "AcpAgentManager.h"
+#include "AcpAgentRegistry.h"
 #include "NotepadNextApplication.h"
 #include "TerminalCwdResolver.h"
 #include "TerminalManager.h"
@@ -155,7 +157,10 @@ void Registrar::terminal()
          Registrar::workspaceArgSpec(),
          optional(QStringLiteral("command"), ArgType::String,
                   QStringLiteral("typed at the prompt and run (Enter); for a command whose exit code you want, use "
-                                 "terminal.run"))},
+                                 "terminal.run")),
+         optional(QStringLiteral("agent"), ArgType::String,
+                  QStringLiteral("agent id from ai.agents: the shell also gets that agent's environment variables "
+                                 "(e.g. to sign in to it) and the tab its name; local workspaces only"))},
         [w = w](const CommandContext &ctx) {
             remote::ExecutionContext *context = nullptr;
             QString cwd;
@@ -164,7 +169,28 @@ void Registrar::terminal()
             TerminalDock *term = nullptr;
             QString error;
             const QString command = ctx.str(QStringLiteral("command"));
-            if (!command.isEmpty())
+            const QString agentId = ctx.str(QStringLiteral("agent"));
+            if (!agentId.isEmpty()) {
+                AcpAgentManager *agents = Registrar::application(w)->getAiAgentManager();
+                AcpAgentRegistry *registry = agents ? agents->registry() : nullptr;
+                if (!registry || !registry->contains(agentId)) {
+                    ctx.fail(404, QStringLiteral("no agent '%1'; ai.agents lists them").arg(agentId));
+                    return;
+                }
+                if (context) {
+                    ctx.fail(409, QStringLiteral("an agent's environment applies to terminals on this machine; pass "
+                                                 "a local workspace or cwd"));
+                    return;
+                }
+                term = w->openAgentTerminal(registry->agent(agentId), cwd, &error);
+                if (term && !command.isEmpty()) {
+                    if (TerminalWidget *tw = term->terminalWidget()) {
+                        const QByteArray bytes = (command + QLatin1Char('\r')).toUtf8();
+                        QObject::connect(tw, &TerminalWidget::firstOutputReceived, tw,
+                                         [tw, bytes]() { tw->writeToPty(bytes); }, Qt::SingleShotConnection);
+                    }
+                }
+            } else if (!command.isEmpty())
                 term = w->terminalManager->openTerminalWithInput(context, cwd, command + QLatin1Char('\r'));
             else if (context)
                 term = w->terminalManager->openRemoteTerminal(context, cwd, QString());

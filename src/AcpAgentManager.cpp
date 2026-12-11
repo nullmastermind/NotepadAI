@@ -49,6 +49,9 @@
 #include <QTimer>
 #include <QUuid>
 
+#include <memory>
+#include <utility>
+
 Q_LOGGING_CATEGORY(lcAcpManager, "notepadnext.acp.manager")
 
 namespace {
@@ -206,6 +209,71 @@ AiAgentDock *AcpAgentManager::openAgent(const QString &agentId, const QString &w
                          << "cwd" << projectId
                          << "remote" << isRemote;
     return dock;
+}
+
+void AcpAgentManager::fetchModelCatalog(const QString &agentId, const QString &workingDirectory, QObject *context,
+                                        ModelCatalogDone done)
+{
+    const AcpAgentDefinition agent = m_registry ? m_registry->agent(agentId) : AcpAgentDefinition{};
+    if (agent.id.isEmpty()) {
+        done({}, tr("There is no agent \"%1\".").arg(agentId));
+        return;
+    }
+    QVector<CatalogWaiter> &waiters = m_catalogWaiters[agentId];
+    waiters.append({QPointer<QObject>(context), std::move(done)});
+    if (waiters.size() > 1)
+        return; // joins the fetch already running
+
+    // A bare connection: no model, no history, no MCP servers, no prompt. Its
+    // session/new answer carries the catalogs; deleting it closes the session.
+    auto *conn = new AcpConnection(this);
+    conn->setAutoApprovePolicyProvider([]() { return QString(); });
+    auto settled = std::make_shared<bool>(false);
+    auto finish = [this, agentId, conn, settled](const AcpModelCatalog::Catalog &catalog, const QString &error) {
+        if (std::exchange(*settled, true))
+            return;
+        conn->deleteLater();
+        finishModelCatalogFetch(agentId, catalog, error);
+    };
+    connect(conn, &AcpConnection::initialized, this,
+            [finish](const AcpProtocol::AcpAgentInfo &, const QList<AcpProtocol::AcpCommandInfo> &,
+                     const QList<AcpProtocol::AcpModeInfo> &, const QString &,
+                     const QList<AcpProtocol::AcpModelInfo> &models, const QString &currentModel,
+                     const QList<AcpProtocol::AcpConfigOption> &configOptions) {
+                const AcpModelCatalog::Catalog catalog =
+                    AcpModelCatalog::fromSession(models, currentModel, configOptions);
+                finish(catalog, catalog.isEmpty() ? tr("The agent offers no model or effort choice.") : QString());
+            });
+    connect(conn, &AcpConnection::errorOccurred, this,
+            [finish](AcpErrorClassifier::AcpErrorKind, const QString &friendly) { finish({}, friendly); });
+    connect(conn, &AcpConnection::requestFailed, this, [finish](const QString &message) { finish({}, message); });
+    connect(conn, &AcpConnection::agentExited, this, [finish](int code, QProcess::ExitStatus) {
+        finish({}, tr("The agent exited (code %1) before it listed its models.").arg(code));
+    });
+    constexpr int kFetchTimeoutMs = 90 * 1000;
+    QTimer::singleShot(kFetchTimeoutMs, conn, [finish]() { finish({}, tr("The agent did not answer in time.")); });
+    qCInfo(lcAcpManager) << "fetching the model catalog of" << agentId;
+    conn->spawn(agent, workingDirectory);
+}
+
+void AcpAgentManager::finishModelCatalogFetch(const QString &agentId, const AcpModelCatalog::Catalog &catalog,
+                                              const QString &error)
+{
+    if (error.isEmpty())
+        m_modelCatalogs.insert(agentId, catalog);
+    const QVector<CatalogWaiter> waiters = m_catalogWaiters.take(agentId);
+    for (const CatalogWaiter &w : waiters) {
+        if (!w.context.isNull() && w.done)
+            w.done(catalog, error);
+    }
+}
+
+std::optional<AcpModelCatalog::Catalog> AcpAgentManager::cachedModelCatalog(const QString &agentId) const
+{
+    const auto it = m_modelCatalogs.constFind(agentId);
+    if (it == m_modelCatalogs.cend())
+        return std::nullopt;
+    return *it;
 }
 
 QString AcpAgentManager::runHeadlessPrompt(const QString &agentId, const QString &workingDirectory,

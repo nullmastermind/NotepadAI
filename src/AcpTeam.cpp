@@ -31,16 +31,26 @@ QJsonObject toJson(const Definition &team)
 {
     QJsonArray members;
     for (const Member &m : team.members) {
-        members.append(QJsonObject{{QStringLiteral("name"), m.name},
-                                   {QStringLiteral("job"), m.job},
-                                   {QStringLiteral("agent"), m.agentId}});
+        QJsonObject o{{QStringLiteral("name"), m.name},
+                      {QStringLiteral("job"), m.job},
+                      {QStringLiteral("agent"), m.agentId}};
+        if (!m.model.isEmpty())
+            o.insert(QStringLiteral("model"), m.model);
+        if (!m.effort.isEmpty())
+            o.insert(QStringLiteral("effort"), m.effort);
+        members.append(o);
     }
-    return {{QStringLiteral("id"), team.id},
-            {QStringLiteral("name"), team.name},
-            {QStringLiteral("instructions"), team.instructions},
-            {QStringLiteral("orchestratorAgent"), team.orchestratorAgentId},
-            {QStringLiteral("notifyEvery"), team.notifyEvery},
-            {QStringLiteral("members"), members}};
+    QJsonObject obj{{QStringLiteral("id"), team.id},
+                    {QStringLiteral("name"), team.name},
+                    {QStringLiteral("instructions"), team.instructions},
+                    {QStringLiteral("orchestratorAgent"), team.orchestratorAgentId},
+                    {QStringLiteral("notifyEvery"), team.notifyEvery},
+                    {QStringLiteral("members"), members}};
+    if (!team.orchestratorModel.isEmpty())
+        obj.insert(QStringLiteral("orchestratorModel"), team.orchestratorModel);
+    if (!team.orchestratorEffort.isEmpty())
+        obj.insert(QStringLiteral("orchestratorEffort"), team.orchestratorEffort);
+    return obj;
 }
 
 Definition fromJson(const QJsonObject &obj)
@@ -50,6 +60,8 @@ Definition fromJson(const QJsonObject &obj)
     team.name = obj.value(QStringLiteral("name")).toString();
     team.instructions = obj.value(QStringLiteral("instructions")).toString();
     team.orchestratorAgentId = obj.value(QStringLiteral("orchestratorAgent")).toString();
+    team.orchestratorModel = obj.value(QStringLiteral("orchestratorModel")).toString();
+    team.orchestratorEffort = obj.value(QStringLiteral("orchestratorEffort")).toString();
     team.notifyEvery = std::clamp(obj.value(QStringLiteral("notifyEvery")).toInt(kDefaultNotifyEvery), 0,
                                   kMaxNotifyEvery);
     const QJsonArray members = obj.value(QStringLiteral("members")).toArray();
@@ -58,7 +70,9 @@ Definition fromJson(const QJsonObject &obj)
         const QJsonObject o = v.toObject();
         team.members.append({o.value(QStringLiteral("name")).toString(),
                              o.value(QStringLiteral("job")).toString(),
-                             o.value(QStringLiteral("agent")).toString()});
+                             o.value(QStringLiteral("agent")).toString(),
+                             o.value(QStringLiteral("model")).toString(),
+                             o.value(QStringLiteral("effort")).toString()});
     }
     return team;
 }
@@ -77,6 +91,26 @@ bool isValidMemberName(const QString &name)
         const char16_t u = c.unicode();
         return (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_' || u == '-';
     });
+}
+
+QString normalizeMemberName(const QString &typed)
+{
+    // NFD splits "ậ" into "a" + combining marks, which then fall out below.
+    const QString decomposed = typed.normalized(QString::NormalizationForm_D);
+    QString out;
+    out.reserve(std::min<qsizetype>(decomposed.size(), kMaxNameLength));
+    for (const QChar c : decomposed) {
+        if (out.size() >= kMaxNameLength)
+            break;
+        char16_t u = c.toLower().unicode();
+        if (u == u'đ') // đ has no decomposition
+            u = 'd';
+        if ((u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_' || u == '-')
+            out.append(QChar(u));
+        else if (c.isSpace())
+            out.append(QLatin1Char('-'));
+    }
+    return out;
 }
 
 QStringList participants(const Definition &team)
@@ -104,6 +138,37 @@ QString agentIdOf(const Definition &team, const QString &participant)
         return team.orchestratorAgentId;
     const Member *m = member(team, participant);
     return m ? m->agentId : QString();
+}
+
+QString modelOf(const Definition &team, const QString &participant)
+{
+    if (participant == QLatin1String(kOrchestrator))
+        return team.orchestratorModel;
+    const Member *m = member(team, participant);
+    return m ? m->model : QString();
+}
+
+QString effortOf(const Definition &team, const QString &participant)
+{
+    if (participant == QLatin1String(kOrchestrator))
+        return team.orchestratorEffort;
+    const Member *m = member(team, participant);
+    return m ? m->effort : QString();
+}
+
+QString mentionNote(const QStringList &mentioned)
+{
+    if (mentioned.isEmpty())
+        return {};
+    QStringList at;
+    at.reserve(mentioned.size());
+    for (const QString &name : mentioned)
+        at.append(QLatin1Char('@') + name);
+    const QString who = at.join(QStringLiteral(", "));
+    return QStringLiteral("[NotepadAI note, not part of the request] %1 %2 your team; send_message reaches %3 "
+                          "(`to`: the name without \"@\").")
+        .arg(who, mentioned.size() == 1 ? QStringLiteral("is in") : QStringLiteral("are in"),
+             mentioned.size() == 1 ? QStringLiteral("them") : QStringLiteral("each of them"));
 }
 
 QString validate(const Definition &team, const std::function<bool(const QString &)> &agentExists)

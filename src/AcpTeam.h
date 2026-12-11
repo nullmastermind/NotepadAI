@@ -37,6 +37,9 @@ struct Member
     QString name;    // [a-z0-9_-]{1,32}, unique, not reserved
     QString job;     // what it does; in its preamble and in everyone's roster
     QString agentId; // the agent that runs it
+    // What its session starts on; empty = the agent's own default.
+    QString model;
+    QString effort;
 };
 
 struct Definition
@@ -45,6 +48,8 @@ struct Definition
     QString name;
     QString instructions;        // how the team works; the orchestrator's briefing
     QString orchestratorAgentId; // the agent that runs the orchestrator
+    QString orchestratorModel;   // empty = the agent's own default
+    QString orchestratorEffort;  // empty = the agent's own default
     // Every this many team messages since the user last typed in a run, the
     // orchestrator gets a notice to look for loops. 0 = off.
     int notifyEvery = kDefaultNotifyEvery;
@@ -57,11 +62,21 @@ Definition fromJson(const QJsonObject &obj);
 bool isReservedName(const QString &name);
 // [a-z0-9_-]{1,32} and not reserved.
 bool isValidMemberName(const QString &name);
+// What a typed member name becomes as the user types: lowercase, accents and
+// "đ" folded to ASCII, whitespace to "-", anything else outside a-z0-9_- dropped,
+// cut to kMaxNameLength. Not a reserved-name check.
+QString normalizeMemberName(const QString &typed);
 // The orchestrator and every member, orchestrator first.
 QStringList participants(const Definition &team);
 const Member *member(const Definition &team, const QString &name);
 // The agent that runs `participant` (orchestrator or member); empty if unknown.
 QString agentIdOf(const Definition &team, const QString &participant);
+// The model / effort `participant` starts on (empty = the agent's default).
+QString modelOf(const Definition &team, const QString &participant);
+QString effortOf(const Definition &team, const QString &participant);
+// The hidden note a prompt that "@"-mentions these participants carries: who
+// they are and how to reach them. Empty when none.
+QString mentionNote(const QStringList &mentioned);
 
 // Why the team cannot be saved or started; empty when it can. `agentExists`
 // (optional) checks the orchestrator's and members' agent ids.

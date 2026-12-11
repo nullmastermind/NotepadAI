@@ -76,6 +76,11 @@ public slots:
     // Both return the new terminal, or nullptr when it could not be opened.
     // error: set instead of a message box when the terminal cannot start.
     TerminalDock *openTerminal(const QString &cwd, QString *error = nullptr);
+    // Local terminal whose shell also gets `env` ("KEY=VALUE", over the
+    // inherited environment), named `name` (empty: the automatic title).
+    // Restarting it keeps the variables.
+    TerminalDock *openTerminalWithEnv(const QString &cwd, const QStringList &env, const QString &name,
+                                      QString *error = nullptr);
     // Remote terminal: PTY over an SSH channel on `ctx` (captured at spawn into
     // the dock). `remoteCwd` is a POSIX path on the host; `shell` empty → the
     // remote default ($SHELL). No local PTY probe (the backend is remote).

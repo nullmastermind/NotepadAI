@@ -922,7 +922,7 @@ std::optional<QList<AcpPlanEntry>> antigravityPlanFromToolCall(const QString &na
     const QJsonArray arr = steps.toArray();
     QList<AcpPlanEntry> plan;
     plan.reserve(arr.size());
-    for (const QJsonValue &v : arr) {
+    for (const auto &v : arr) {
         const QJsonObject o = v.toObject();
         AcpPlanEntry e;
         e.text = o.value(QLatin1String("title")).toString();

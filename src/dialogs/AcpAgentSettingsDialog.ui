@@ -134,6 +134,29 @@
             </widget>
            </item>
            <item>
+            <spacer name="terminalGroupSpacer">
+             <property name="orientation">
+              <enum>Qt::Vertical</enum>
+             </property>
+             <property name="sizeType">
+              <enum>QSizePolicy::Fixed</enum>
+             </property>
+             <property name="sizeHint" stdset="0">
+              <size>
+               <width>20</width>
+               <height>12</height>
+              </size>
+             </property>
+            </spacer>
+           </item>
+           <item>
+            <widget class="QPushButton" name="openTerminalButton">
+             <property name="text">
+              <string>Open Terminal</string>
+             </property>
+            </widget>
+           </item>
+           <item>
             <spacer name="buttonColumnSpacer">
              <property name="orientation">
               <enum>Qt::Vertical</enum>

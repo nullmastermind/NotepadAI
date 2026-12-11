@@ -55,6 +55,8 @@ class Converter;
 class DefaultDirectoryManager;
 class TabsQuickActionsBar;
 class TerminalManager;
+class TerminalDock;
+struct AcpAgentDefinition;
 class AiAgentDock;
 class FindInFolderDock;
 class FolderAsWorkspaceDock;
@@ -324,6 +326,10 @@ private:
     FolderAsWorkspaceDock *activeWorkspaceDock() const;
     QString currentWorkspaceRoot() const;
     QStringList openWorkspaceRoots() const;
+    // A terminal on this machine whose shell gets `agent`'s environment
+    // variables, named after the agent (AI Agents > Open Terminal,
+    // terminal.open agent). `cwd` empty: the active local workspace, else home.
+    TerminalDock *openAgentTerminal(const AcpAgentDefinition &agent, const QString &cwd, QString *error);
     void syncTerminalWorkspaceFilter(const FolderAsWorkspaceDock *exclude = nullptr);
 
     // Resolve which open workspace dock should host a "Show in Workspace"

@@ -16,6 +16,7 @@
 #include "AcpSessionModel.h"
 #include "AcpTeamRegistry.h"
 #include "AcpTeamWire.h"
+#include "ComposerMention.h"
 #include "TeamMcp.h"
 #include "control/ControlEvents.h"
 #include "docks/AiAgentDock.h"
@@ -34,7 +35,7 @@ Q_LOGGING_CATEGORY(lcAcpTeam, "notepadai.acp.team")
 
 namespace {
 
-const QString kOrchestrator = QString::fromLatin1(AcpTeam::kOrchestrator);
+constexpr QLatin1String kOrchestrator(AcpTeam::kOrchestrator);
 constexpr char kMarkerTeamPermission[] = "team-permission";
 
 qint64 nowMs()
@@ -195,6 +196,12 @@ AcpTeamManager::StartResult AcpTeamManager::startTeam(const QString &teamId, con
         result.error = tr("The orchestrator's agent could not be started.");
         return result;
     }
+    if (AcpSessionView *view = dock->viewFor(sessionId)) {
+        AcpSessionView::SpawnSelection selection; // the mode: the user's default
+        selection.model = team.orchestratorModel;
+        selection.effort = team.orchestratorEffort;
+        view->setSpawnSelection(selection);
+    }
     result.runId = runId;
     result.orchestratorSession = sessionId;
     result.dock = dock;
@@ -212,7 +219,7 @@ AcpTeamManager::Run *AcpTeamManager::ensureRun(const QString &runId, const QJson
         return run;
     auto run = std::make_shared<Run>(runId, AcpTeam::fromJson(team));
     Run *raw = run.get();
-    m_runs.insert(runId, std::move(run));
+    m_runs.emplace(runId, std::move(run));
     emit runsChanged();
     return raw;
 }
@@ -373,8 +380,12 @@ void AcpTeamManager::wire(const QString &sessionId)
         return AcpSessionView::IdlePrompt{delivery->display, QString::fromLatin1(AcpTeamWire::kMarker),
                                           delivery->wire};
     });
-    view->setWireDecorator([guard, runId, participant](const QString &wireText) {
-        return guard ? guard->wireWithBriefing(runId, participant, wireText) : wireText;
+    view->setWireDecorator([guard, runId, participant](const QString &wireText, const QString &marker) {
+        if (!guard)
+            return wireText;
+        // Team messages already say who wrote what: only other prompts get the mention note.
+        const QString wire = marker.isEmpty() ? guard->wireWithMentions(runId, participant, wireText) : wireText;
+        return guard->wireWithBriefing(runId, participant, wire);
     });
     wires << connect(view, &AcpSessionView::promptDispatched, this,
                      withRun([](Run &run, const QString &, const QString &marker, bool fromGoalAgent) {
@@ -472,7 +483,7 @@ void AcpTeamManager::endRun(const QString &runId, bool closeMembers)
             AiAgentDock *dock = m_agents->dockOf(it.value());
             if (AcpSessionView *view = dock ? dock->viewFor(it.value()) : nullptr) {
                 auto told = std::make_shared<bool>(false);
-                view->setWireDecorator([told](const QString &wireText) {
+                view->setWireDecorator([told](const QString &wireText, const QString &) {
                     if (std::exchange(*told, true))
                         return wireText;
                     return wireText
@@ -600,6 +611,22 @@ void AcpTeamManager::spawn(Run &run, const QString &participant)
         fail(QStringLiteral("Its agent could not be started."));
         return;
     }
+    // The member starts on the team's model / effort and on the permission
+    // mode the orchestrator is in now.
+    AcpSessionView::SpawnSelection selection;
+    selection.model = AcpTeam::modelOf(run.router.team(), participant);
+    selection.effort = AcpTeam::effortOf(run.router.team(), participant);
+    if (const AcpSessionModel *lead = m_agents->modelFor(orchestratorSession)) {
+        selection.mode = lead->currentModeId();
+        for (const AcpProtocol::AcpModeInfo &mode : lead->availableModes()) {
+            if (mode.id == selection.mode) {
+                selection.modeName = mode.name;
+                break;
+            }
+        }
+    }
+    if (AcpSessionView *view = dock->viewFor(run.sessionOf.value(participant)))
+        view->setSpawnSelection(selection);
     if (!dock->parentWidget())
         emit dockOpened(dock);
 }
@@ -735,6 +762,17 @@ QString AcpTeamManager::wireWithBriefing(const QString &runId, const QString &pa
     if (wire.startsWith(QLatin1Char('/')))
         return wire + QStringLiteral("\n\n") + briefing;
     return briefing + QStringLiteral("\n\n") + wire;
+}
+
+QString AcpTeamManager::wireWithMentions(const QString &runId, const QString &participant, const QString &wire) const
+{
+    const Run *run = runOf(runId);
+    if (!run)
+        return wire;
+    QStringList others = run->router.participants();
+    others.removeAll(participant);
+    const QString note = AcpTeam::mentionNote(ComposerMention::mentioned(wire, others));
+    return note.isEmpty() ? wire : wire + QStringLiteral("\n\n") + note;
 }
 
 QJsonObject AcpTeamManager::messageJson(const AcpTeamRouter::Message &m, const QString &runId)

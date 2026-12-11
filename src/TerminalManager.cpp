@@ -221,6 +221,25 @@ TerminalDock *TerminalManager::openTerminal(const QString &cwd, QString *error)
     return dock;
 }
 
+TerminalDock *TerminalManager::openTerminalWithEnv(const QString &cwd, const QStringList &env, const QString &name,
+                                                   QString *error)
+{
+    const QString shell = localShell(error);
+    if (shell.isEmpty())
+        return nullptr;
+
+    // No task command: a plain interactive shell that carries `env`.
+    auto *dock = new TerminalDock(shell, cwd, QString(), QString(), env, m_mainWindow);
+
+    rememberDock(dock);
+
+    configureDock(dock);
+    placeInEditor(dock);
+    if (!name.isEmpty())
+        dock->setCustomName(name);
+    return dock;
+}
+
 TerminalDock *TerminalManager::openRemoteTerminal(remote::ExecutionContext *ctx,
                                                   const QString &remoteCwd, const QString &shell)
 {

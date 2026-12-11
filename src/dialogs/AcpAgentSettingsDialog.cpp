@@ -479,6 +479,9 @@ AcpAgentSettingsDialog::AcpAgentSettingsDialog(AcpAgentRegistry *registry,
     ui->removeButton->setToolTip(tr("Remove the selected agent (Delete)"));
     ui->moveUpButton->setToolTip(tr("Move the selected agent up (Alt+Up)"));
     ui->moveDownButton->setToolTip(tr("Move the selected agent down (Alt+Down)"));
+    ui->openTerminalButton->setToolTip(tr("Open a terminal with the selected agent's environment variables, "
+                                          "e.g. to sign in to it"));
+    ui->openTerminalButton->setVisible(false); // until setOpenTerminalHandler
 
     connect(ui->addButton, &QPushButton::clicked, this, &AcpAgentSettingsDialog::onAdd);
     connect(ui->editButton, &QPushButton::clicked, this, &AcpAgentSettingsDialog::onEdit);
@@ -486,6 +489,7 @@ AcpAgentSettingsDialog::AcpAgentSettingsDialog(AcpAgentRegistry *registry,
     connect(ui->removeButton, &QPushButton::clicked, this, &AcpAgentSettingsDialog::onRemove);
     connect(ui->moveUpButton, &QPushButton::clicked, this, &AcpAgentSettingsDialog::onMoveUp);
     connect(ui->moveDownButton, &QPushButton::clicked, this, &AcpAgentSettingsDialog::onMoveDown);
+    connect(ui->openTerminalButton, &QPushButton::clicked, this, &AcpAgentSettingsDialog::onOpenTerminal);
     connect(list, &QListWidget::itemSelectionChanged,
         this, &AcpAgentSettingsDialog::onSelectionChanged);
     connect(list, &QListWidget::itemActivated, this, [this]() { onEdit(); });
@@ -548,11 +552,11 @@ AcpAgentSettingsDialog::~AcpAgentSettingsDialog()
     delete ui;
 }
 
-void AcpAgentSettingsDialog::addTeamsPage(AcpTeamRegistry *teams)
+void AcpAgentSettingsDialog::addTeamsPage(AcpTeamRegistry *teams, AcpAgentManager *models)
 {
     if (!teams || findChild<AcpTeamSettingsPage *>())
         return;
-    auto *page = new AcpTeamSettingsPage(teams, m_registry, ui->tabWidget);
+    auto *page = new AcpTeamSettingsPage(teams, m_registry, models, ui->tabWidget);
     page->setObjectName(QStringLiteral("teamsTab"));
     ui->tabWidget->insertTab(1, page, tr("Teams"));
 }
@@ -704,6 +708,21 @@ void AcpAgentSettingsDialog::onSelectionChanged()
     ui->removeButton->setEnabled(hasSelection);
     ui->moveUpButton->setEnabled(hasSelection && row > 0);
     ui->moveDownButton->setEnabled(hasSelection && row < ui->agentList->count() - 1);
+    ui->openTerminalButton->setEnabled(hasSelection);
+}
+
+void AcpAgentSettingsDialog::setOpenTerminalHandler(std::function<void(const QString &agentId)> handler)
+{
+    m_openTerminal = std::move(handler);
+    ui->openTerminalButton->setVisible(static_cast<bool>(m_openTerminal));
+}
+
+void AcpAgentSettingsDialog::onOpenTerminal()
+{
+    const QString id = selectedAgentId();
+    if (id.isEmpty() || !m_openTerminal)
+        return;
+    m_openTerminal(id);
 }
 
 void AcpAgentSettingsDialog::onAdd()
@@ -853,6 +872,8 @@ void AcpAgentSettingsDialog::onAgentContextMenu(const QPoint &pos)
             }
         });
         setDefault->setEnabled(m_registry && m_registry->defaultAgentId() != id);
+        if (m_openTerminal)
+            menu.addAction(tr("Open Terminal"), this, &AcpAgentSettingsDialog::onOpenTerminal);
 
         menu.addSeparator();
         QAction *up = menu.addAction(tr("Move up"), this, &AcpAgentSettingsDialog::onMoveUp);

@@ -23,6 +23,7 @@
 #include "AcpAgentRegistry.h"
 #include "AcpConnection.h"
 #include "AcpSessionModel.h"
+#include "AcpTeam.h"
 #include "AiDockGroup.h"
 #include "ApplicationSettings.h"
 #include "GoalActionParser.h"
@@ -40,18 +41,22 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QInputDialog>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
 #include <QPixmap>
 #include <QPointer>
+#include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QTabBar>
 #include <QTimer>
 #include <QVariant>
 #include <QVBoxLayout>
 #include <Qt>
+
+#include <algorithm>
 
 namespace {
 
@@ -141,7 +146,21 @@ void AiAgentDock::buildUi()
     m_header->setObjectName(QStringLiteral("nn_aiSessionStripHeader"));
     m_header->hide();
 
-    m_stack = new QStackedWidget(container);
+    // A team run on screen: one tab per participant (refreshTeamTabs).
+    m_teamTabs = new QTabBar(container);
+    m_teamTabs->setObjectName(QStringLiteral("nn_aiTeamTabs"));
+    m_teamTabs->setDocumentMode(true);
+    m_teamTabs->setDrawBase(true);
+    m_teamTabs->setExpanding(false);
+    m_teamTabs->setMovable(false);
+    m_teamTabs->setUsesScrollButtons(true);
+    m_teamTabs->setElideMode(Qt::ElideRight);
+    m_teamTabs->hide();
+    connect(m_teamTabs, &QTabBar::currentChanged, this, &AiAgentDock::onTeamTabChosen);
+
+    m_pages = new QStackedWidget(container);
+    m_stack = new QStackedWidget(m_pages);
+    m_pages->addWidget(m_stack);
 
     // QDockAreaLayoutInfo::updateTabBar returns false when count() <= 1, so
     // Qt never shows a dock-area tab bar for a lone ACP dock. This South bar
@@ -154,9 +173,11 @@ void AiAgentDock::buildUi()
     m_localTabBar->setMovable(false);
     m_localTabBar->setShape(QTabBar::RoundedSouth);
     m_localTabBar->hide();
+    connect(m_localTabBar, &QTabBar::tabBarClicked, this, [this](int) { focusCurrentComposer(); });
 
+    layout->addWidget(m_teamTabs);
     layout->addWidget(m_header);
-    layout->addWidget(m_stack, 1);
+    layout->addWidget(m_pages, 1);
     layout->addWidget(m_localTabBar);
     setWidget(container);
 }
@@ -830,10 +851,10 @@ void AiAgentDock::closeEvent(QCloseEvent *event)
         return;
     }
 
-    if (!tryCloseSlot(m_current)) {
-        event->ignore();
-        return;
-    }
+    // Several sessions: close the one on screen (a team, through its orchestrator).
+    const QVector<StripEntry> entries = stripEntries();
+    const int entry = entryIndexOfSlot(entries, m_current);
+    tryCloseSlot(entry >= 0 ? entryCloseSlot(entries.at(entry)) : m_current);
     event->ignore();
 }
 
@@ -860,7 +881,11 @@ void AiAgentDock::closeGroup()
     }
     if (anyBusy && !confirmCloseWhileRunning())
         return;
+    closeAllSlots();
+}
 
+void AiAgentDock::closeAllSlots()
+{
     for (Slot &slot : m_slots) {
         if (slot.connection)
             slot.connection->cancelPrompt();
@@ -868,6 +893,8 @@ void AiAgentDock::closeGroup()
 
     m_acceptingWidgetClose = true;
     if (m_agentManager) {
+        // By id: closing the orchestrator closes the members too (its run
+        // ends unasked), so later ids may already be gone (a no-op).
         QStringList ids;
         ids.reserve(m_slots.size());
         for (const Slot &slot : m_slots)
@@ -902,8 +929,9 @@ void AiAgentDock::onMetadataChanged()
 
 void AiAgentDock::refreshTitle()
 {
+    // The colon introduces the numbers: one per session, one per team run.
     setWindowTitle(aiDockWindowTitle(aiDockProjectBasename(m_workingDirectory),
-                                     m_slots.size()));
+                                     static_cast<int>(stripEntries().size())));
     if (m_localTabBar && m_localTabBar->isVisible() && m_localTabBar->count() > 0)
         m_localTabBar->setTabText(0, windowTitle());
     // QDockAreaLayoutInfo::updateTabBar copies windowTitle into tabToolTip
@@ -992,7 +1020,11 @@ void AiAgentDock::switchTo(int index)
     const bool changed = m_current != index;
     m_current = index;
     m_stack->setCurrentIndex(index);
+    m_notStartedFor.clear();
+    m_pages->setCurrentWidget(m_stack);
     m_slots[index].hasActivity = false;
+    if (const QString run = slotRunId(m_slots.at(index)); !run.isEmpty())
+        m_runShown.insert(run, m_slots.at(index).sessionId);
     pushStripSnapshots();
     refreshActivityIcon();
     if (changed)
@@ -1242,16 +1274,16 @@ void AiAgentDock::ensureStrip()
     if (m_strip)
         return;
     m_strip = new AiDockSessionStrip(m_header);
-    connect(m_strip, &AiDockSessionStrip::activated, this, [this](int index) {
-        switchTo(index);
-        raise();
-    });
-    connect(m_strip, &AiDockSessionStrip::closeRequested, this, &AiAgentDock::closeSlot);
-    connect(m_strip, &AiDockSessionStrip::moveRequested, this, &AiAgentDock::moveSlot);
-    connect(m_strip, &AiDockSessionStrip::contextMenuRequested, this, [this](int index, const QPoint &globalPos) {
+    // Strip numbers are entries (stripEntries): a session, or a whole team run.
+    connect(m_strip, &AiDockSessionStrip::activated, this, &AiAgentDock::activateEntry);
+    connect(m_strip, &AiDockSessionStrip::closeRequested, this, &AiAgentDock::closeEntry);
+    connect(m_strip, &AiDockSessionStrip::moveRequested, this, &AiAgentDock::moveEntry);
+    connect(m_strip, &AiDockSessionStrip::contextMenuRequested, this, [this](int entry, const QPoint &globalPos) {
         // By id, taken before the menu's nested loop can reorder or close
         // sessions. Non-blocking popup: the strip may be rebuilt meanwhile.
-        const QString id = sessionIdAt(index);
+        const QVector<StripEntry> entries = stripEntries();
+        const QString id = entry >= 0 && entry < entries.size() ? sessionIdAt(entrySlot(entries.at(entry)))
+                                                                 : QString();
         if (id.isEmpty())
             return;
         auto *menu = new QMenu(this);
@@ -1378,6 +1410,7 @@ void AiAgentDock::reinstallStrip()
         m_headerLayout->removeWidget(m_strip);
         bar->setTabButton(tabIndex, QTabBar::RightSide, m_strip);
         m_tabBarForStrip = bar;
+        connect(bar, &QTabBar::tabBarClicked, this, &AiAgentDock::onHostTabClicked, Qt::UniqueConnection);
         m_strip->show();
         refreshProjectTooltip();
         return;
@@ -1395,25 +1428,40 @@ void AiAgentDock::reinstallStrip()
 void AiAgentDock::pushStripSnapshots()
 {
     refreshAgentButton();
+    refreshTeamTabs();
     if (!m_strip || m_slots.isEmpty())
         return;
+    const QVector<StripEntry> entries = stripEntries();
     QVector<AiDockSessionStrip::SlotSnapshot> snaps;
-    snaps.reserve(m_slots.size());
+    snaps.reserve(entries.size());
     const bool raised = m_onScreen;
-    for (int i = 0; i < m_slots.size(); ++i) {
-        const Slot &slot = m_slots.at(i);
+    for (const StripEntry &entry : entries) {
         AiDockSessionStrip::SlotSnapshot snap;
-        snap.agent = resolvedAgentName(slot);
-        snap.busy = slotWorking(slot);
         // The open session of a dock on screen shows its own prompt: no dot.
-        snap.waiting = slotWaiting(slot) && !(raised && i == m_current);
-        snap.busySinceMs = slot.busySinceMs;
-        snap.activity = slot.hasActivity;
+        for (int i : entry.slotIndexes) {
+            const Slot &slot = m_slots.at(i);
+            if (slotWorking(slot)) {
+                snap.busy = true;
+                if (slot.busySinceMs > 0 && (snap.busySinceMs == 0 || slot.busySinceMs < snap.busySinceMs))
+                    snap.busySinceMs = slot.busySinceMs;
+            }
+            snap.waiting = snap.waiting || (slotWaiting(slot) && !(raised && i == m_current));
+            snap.activity = snap.activity || slot.hasActivity;
+        }
+        // A team's number speaks for its orchestrator, named after the team.
+        const int lead = entry.runId.isEmpty() ? entry.slotIndexes.first() : entryCloseSlot(entry);
+        const Slot &slot = m_slots.at(lead);
+        snap.agent = resolvedAgentName(slot);
         snap.lastUserPreview = lastUserPreviewFor(slot.model);
-        snap.name = slot.model ? slot.model->displayName() : QString();
+        const QString teamName = entry.runId.isEmpty()
+            ? QString()
+            : teamOfRun(entry.runId).value(QStringLiteral("name")).toString().simplified();
+        snap.name = !teamName.isEmpty() ? tr("Team: %1").arg(teamName)
+                    : slot.model            ? slot.model->displayName()
+                                            : QString();
         snaps.append(std::move(snap));
     }
-    m_strip->setSlots(m_slots.size(), m_current, snaps);
+    m_strip->setSlots(static_cast<int>(entries.size()), entryIndexOfSlot(entries, m_current), snaps);
 }
 
 void AiAgentDock::refreshAgentButton()
@@ -1472,6 +1520,417 @@ QTabBar *AiAgentDock::hostTabBar(int *tabIndex) const
         }
     }
     return nullptr;
+}
+
+// ---------- Teams in the session strip -----------------------------------------
+
+QString AiAgentDock::slotRunId(const Slot &slot)
+{
+    return slot.model ? slot.model->teamInfo().runId : QString();
+}
+
+QVector<AiAgentDock::StripEntry> AiAgentDock::stripEntries() const
+{
+    // One number per ordinary session; a team run's sessions share one, placed
+    // where its first session sits. O(slots), a team run is a handful of slots.
+    QVector<StripEntry> entries;
+    entries.reserve(m_slots.size());
+    for (int i = 0; i < m_slots.size(); ++i) {
+        const QString run = slotRunId(m_slots.at(i));
+        if (!run.isEmpty()) {
+            auto it = std::find_if(entries.begin(), entries.end(),
+                                   [&run](const StripEntry &e) { return e.runId == run; });
+            if (it != entries.end()) {
+                it->slotIndexes.append(i);
+                continue;
+            }
+        }
+        entries.append({run, {i}});
+    }
+    return entries;
+}
+
+int AiAgentDock::entryIndexOfSlot(const QVector<StripEntry> &entries, int slot)
+{
+    for (int e = 0; e < entries.size(); ++e) {
+        if (entries.at(e).slotIndexes.contains(slot))
+            return e;
+    }
+    return -1;
+}
+
+int AiAgentDock::orchestratorSlot(const StripEntry &entry) const
+{
+    for (int i : entry.slotIndexes) {
+        if (slotParticipant(m_slots.at(i)) == QLatin1String(AcpTeam::kOrchestrator))
+            return i;
+    }
+    return -1;
+}
+
+int AiAgentDock::entrySlot(const StripEntry &entry) const
+{
+    if (entry.runId.isEmpty())
+        return entry.slotIndexes.first();
+    // The team member last looked at, else the orchestrator.
+    const int shown = indexOfSession(m_runShown.value(entry.runId));
+    if (entry.slotIndexes.contains(shown))
+        return shown;
+    const int orchestrator = orchestratorSlot(entry);
+    return orchestrator >= 0 ? orchestrator : entry.slotIndexes.first();
+}
+
+int AiAgentDock::entryCloseSlot(const StripEntry &entry) const
+{
+    // A team closes through its orchestrator, whose close asks what becomes
+    // of the members.
+    const int orchestrator = entry.runId.isEmpty() ? -1 : orchestratorSlot(entry);
+    return orchestrator >= 0 ? orchestrator : entrySlot(entry);
+}
+
+void AiAgentDock::activateEntry(int entry)
+{
+    const QVector<StripEntry> entries = stripEntries();
+    if (entry < 0 || entry >= entries.size())
+        return;
+    switchTo(entrySlot(entries.at(entry)));
+    raise();
+    focusCurrentComposer();
+}
+
+void AiAgentDock::closeEntry(int entry)
+{
+    const QVector<StripEntry> entries = stripEntries();
+    if (entry >= 0 && entry < entries.size())
+        tryCloseSlot(entryCloseSlot(entries.at(entry)));
+}
+
+bool AiAgentDock::moveEntry(int from, int to)
+{
+    QVector<StripEntry> entries = stripEntries();
+    if (from == to || from < 0 || to < 0 || from >= entries.size() || to >= entries.size())
+        return false;
+    entries.move(from, to);
+    // The open session is whoever it is, not whichever number it had.
+    const QString openId = m_slots.at(m_current).sessionId;
+    QVector<Slot> ordered;
+    ordered.reserve(m_slots.size());
+    for (const StripEntry &e : std::as_const(entries)) {
+        for (int i : e.slotIndexes)
+            ordered.append(m_slots.at(i));
+    }
+    m_slots = std::move(ordered);
+    for (int i = 0; i < m_slots.size(); ++i) {
+        if (AcpSessionView *view = m_slots.at(i).view) {
+            m_stack->removeWidget(view);
+            m_stack->insertWidget(i, view);
+        }
+    }
+    m_current = indexOfSession(openId);
+    if (m_notStartedFor.isEmpty()) {
+        if (AcpSessionView *open = m_slots.at(m_current).view)
+            m_stack->setCurrentWidget(open);
+    }
+    pushStripSnapshots();
+    refreshActivityIcon();
+    emit slotsChanged();
+    return true;
+}
+
+QString AiAgentDock::slotParticipant(const Slot &slot) const
+{
+    if (!slot.model)
+        return slot.agentName;
+    if (!slot.model->teamInfo().isEmpty())
+        return slot.model->teamInfo().participant;
+    // A member kept after its run ended: still the name it had.
+    return slot.model->sessionName().isEmpty() ? slot.agentName : slot.model->sessionName();
+}
+
+QJsonObject AiAgentDock::teamOfRun(const QString &runId) const
+{
+    if (runId.isEmpty())
+        return {};
+    for (const Slot &slot : m_slots) {
+        if (slot.model && slot.model->teamInfo().runId == runId && !slot.model->teamInfo().team.isEmpty())
+            return slot.model->teamInfo().team;
+    }
+    return {};
+}
+
+QIcon AiAgentDock::teamTabIcon(const AcpAgentDefinition &agent, ProjectMark mark) const
+{
+    QIcon base = acpAgentIcon(agent, palette());
+    if (mark == ProjectMark::None)
+        return base;
+    // The marks of the session numbers and project tab (ui-dna): red dot =
+    // waiting on you, hollow Highlight ring = working, solid Highlight dot =
+    // new activity. Static: nothing repaints on a timer.
+    constexpr int kSize = 16;
+    constexpr qreal kDot = 7.0;
+    const qreal dpr = devicePixelRatioF();
+    QPixmap pm = base.pixmap(QSize(kSize, kSize), dpr);
+    if (pm.isNull()) {
+        pm = QPixmap(QSize(kSize, kSize) * dpr);
+        pm.setDevicePixelRatio(dpr);
+        pm.fill(Qt::transparent);
+    }
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QRectF dot(kSize - kDot - 0.5, kSize - kDot - 0.5, kDot, kDot);
+    const QColor highlight = palette().color(QPalette::Highlight);
+    const QColor rim = palette().color(QPalette::Window);
+    if (mark == ProjectMark::Working) {
+        p.setPen(QPen(rim, 3.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(dot.adjusted(1, 1, -1, -1));
+        p.setPen(QPen(highlight, 1.6));
+        p.drawEllipse(dot.adjusted(1, 1, -1, -1));
+    } else {
+        p.setPen(QPen(rim, 1.0));
+        p.setBrush(mark == ProjectMark::Waiting ? AiDockSessionStrip::attentionColor() : highlight);
+        p.drawEllipse(dot);
+    }
+    p.end();
+    return QIcon(pm);
+}
+
+void AiAgentDock::refreshMentionCandidates()
+{
+    QStringList participantOf;
+    QStringList runOf;
+    QVector<AcpSessionView *> views;
+    participantOf.reserve(m_slots.size());
+    runOf.reserve(m_slots.size());
+    views.reserve(m_slots.size());
+    for (const Slot &slot : std::as_const(m_slots)) {
+        participantOf.append(slotParticipant(slot));
+        runOf.append(slotRunId(slot));
+        views.append(slot.view);
+    }
+    // Rebuilt only when sessions, their runs or their views change: this
+    // runs on every strip refresh.
+    if (participantOf == m_mentionParticipants && runOf == m_mentionRuns && views == m_mentionViews)
+        return;
+    m_mentionParticipants = participantOf;
+    m_mentionRuns = runOf;
+    m_mentionViews = views;
+
+    // "@" in a session of a run offers everyone else in it. A session outside
+    // a run (a kept member's run ended: send_message reaches nobody) offers no one.
+    const QString orchestrator = QLatin1String(AcpTeam::kOrchestrator);
+    QHash<QString, QVector<AcpSessionView::MentionCandidate>> rosterOf;
+    for (int i = 0; i < m_slots.size(); ++i) {
+        AcpSessionView *view = views.at(i);
+        if (!view)
+            continue;
+        const QString &run = runOf.at(i);
+        if (run.isEmpty()) {
+            view->setMentionCandidates({});
+            continue;
+        }
+        auto roster = rosterOf.find(run);
+        if (roster == rosterOf.end()) {
+            const AcpTeam::Definition team = AcpTeam::fromJson(teamOfRun(run));
+            QVector<AcpSessionView::MentionCandidate> list;
+            for (const QString &name : AcpTeam::participants(team)) {
+                QString detail;
+                if (name == orchestrator) {
+                    detail = tr("Orchestrator");
+                } else if (const AcpTeam::Member *m = AcpTeam::member(team, name)) {
+                    detail = m->job.trimmed().section(QLatin1Char('\n'), 0, 0).trimmed();
+                    constexpr int kMaxDetail = 80;
+                    if (detail.size() > kMaxDetail)
+                        detail = detail.left(kMaxDetail - 1) + QChar(0x2026);
+                }
+                list.append({name, detail});
+            }
+            roster = rosterOf.insert(run, list);
+        }
+        QVector<AcpSessionView::MentionCandidate> others;
+        others.reserve(roster->size());
+        for (const AcpSessionView::MentionCandidate &c : std::as_const(*roster)) {
+            if (c.name != participantOf.at(i))
+                others.append(c);
+        }
+        view->setMentionCandidates(std::move(others));
+    }
+}
+
+void AiAgentDock::refreshTeamTabs()
+{
+    if (!m_teamTabs)
+        return;
+    refreshMentionCandidates();
+
+    // The tabs belong to the team run on screen; an ordinary session has none.
+    const Slot *open = currentSlot();
+    const QString run = !m_notStartedFor.isEmpty() ? m_teamTabRun : (open ? slotRunId(*open) : QString());
+    const QSignalBlocker blocker(m_teamTabs);
+    if (run.isEmpty()) {
+        m_teamTabs->hide();
+        m_teamTabRun.clear();
+        m_teamTabParticipants.clear();
+        m_teamTabSlots.clear();
+        while (m_teamTabs->count() > 0)
+            m_teamTabs->removeTab(m_teamTabs->count() - 1);
+        return;
+    }
+    const AcpTeam::Definition team = AcpTeam::fromJson(teamOfRun(run));
+    const QString orchestrator = QLatin1String(AcpTeam::kOrchestrator);
+
+    QVector<int> runSlots;
+    QStringList runParticipants;
+    for (int i = 0; i < m_slots.size(); ++i) {
+        if (slotRunId(m_slots.at(i)) == run) {
+            runSlots.append(i);
+            runParticipants.append(slotParticipant(m_slots.at(i)));
+        }
+    }
+    // Members not started yet show only while the orchestrator is here; after
+    // it closes nothing will start them.
+    const bool runLive = runParticipants.contains(orchestrator);
+
+    // Orchestrator first, then the roster's order; sessions outside the roster last.
+    QStringList participants;
+    QVector<int> tabSlots;
+    QVector<bool> placed(runSlots.size(), false);
+    for (const QString &name : AcpTeam::participants(team)) {
+        const qsizetype at = runParticipants.indexOf(name);
+        if (at >= 0) {
+            participants.append(name);
+            tabSlots.append(runSlots.at(at));
+            placed[at] = true;
+        } else if (runLive) {
+            participants.append(name);
+            tabSlots.append(-1);
+        }
+    }
+    for (int k = 0; k < runSlots.size(); ++k) {
+        if (!placed.at(k)) {
+            participants.append(runParticipants.at(k));
+            tabSlots.append(runSlots.at(k));
+        }
+    }
+
+    // The not-started member on screen has started (or left): show its session.
+    if (!m_notStartedFor.isEmpty()) {
+        const qsizetype at = participants.indexOf(m_notStartedFor);
+        const int started = at >= 0 ? tabSlots.at(at) : -1;
+        if (at < 0 || started >= 0) {
+            m_notStartedFor.clear();
+            if (started >= 0) {
+                m_current = started;
+                m_stack->setCurrentIndex(started);
+                m_slots[started].hasActivity = false;
+                m_runShown.insert(run, m_slots.at(started).sessionId);
+            }
+            m_pages->setCurrentWidget(m_stack);
+        }
+    }
+
+    if (run != m_teamTabRun || participants != m_teamTabParticipants || tabSlots != m_teamTabSlots) {
+        while (m_teamTabs->count() > 0)
+            m_teamTabs->removeTab(m_teamTabs->count() - 1);
+        for (const QString &name : std::as_const(participants))
+            m_teamTabs->addTab(name == orchestrator ? tr("Orchestrator") : name);
+        m_teamTabRun = run;
+        m_teamTabParticipants = participants;
+        m_teamTabSlots = tabSlots;
+    }
+    m_teamTabs->setVisible(!participants.isEmpty());
+
+    const QColor muted = palette().color(QPalette::PlaceholderText);
+    const bool sessionOnScreen = m_onScreen && m_notStartedFor.isEmpty();
+    for (int t = 0; t < participants.size(); ++t) {
+        const int s = tabSlots.at(t);
+        if (s < 0) {
+            const AcpAgentDefinition agent = m_registry ? m_registry->agent(AcpTeam::agentIdOf(team, participants.at(t)))
+                                                        : AcpAgentDefinition{};
+            m_teamTabs->setTabIcon(t, teamTabIcon(agent, ProjectMark::None));
+            m_teamTabs->setTabTextColor(t, muted);
+            m_teamTabs->setTabToolTip(t, tr("Not started yet: it starts the first time the orchestrator sends it "
+                                            "a message"));
+            continue;
+        }
+        const Slot &slot = m_slots.at(s);
+        // The open session of a panel on screen shows its own prompt: no dot.
+        const bool waiting = slotWaiting(slot) && !(sessionOnScreen && s == m_current);
+        const ProjectMark mark = waiting             ? ProjectMark::Waiting
+                               : slotWorking(slot)   ? ProjectMark::Working
+                               : slot.hasActivity    ? ProjectMark::Activity
+                                                     : ProjectMark::None;
+        const AcpAgentDefinition agent = slotAgent(slot);
+        m_teamTabs->setTabIcon(t, teamTabIcon(agent, mark));
+        m_teamTabs->setTabTextColor(t, QColor()); // the style's colour
+        QString tip = agent.name;
+        if (mark == ProjectMark::Waiting)
+            tip += QLatin1Char('\n') + tr("Waiting for your answer");
+        else if (mark == ProjectMark::Working)
+            tip += QLatin1Char('\n') + tr("Working");
+        else if (mark == ProjectMark::Activity)
+            tip += QLatin1Char('\n') + tr("New messages");
+        m_teamTabs->setTabToolTip(t, tip);
+    }
+    m_teamTabs->setCurrentIndex(m_notStartedFor.isEmpty() ? static_cast<int>(tabSlots.indexOf(m_current))
+                                                          : static_cast<int>(participants.indexOf(m_notStartedFor)));
+}
+
+void AiAgentDock::onTeamTabChosen(int tab)
+{
+    if (tab < 0 || tab >= m_teamTabSlots.size())
+        return;
+    const int slot = m_teamTabSlots.at(tab);
+    if (slot >= 0) {
+        switchTo(slot);
+        focusCurrentComposer(); // only user clicks reach here (refreshes block signals)
+    } else {
+        showNotStarted(m_teamTabParticipants.at(tab));
+    }
+}
+
+void AiAgentDock::focusCurrentComposer()
+{
+    if (m_pages && m_pages->currentWidget() != m_stack)
+        return;
+    if (Slot *slot = currentSlot(); slot && slot->view)
+        slot->view->focusComposer();
+}
+
+void AiAgentDock::onHostTabClicked(int index)
+{
+    int mine = -1;
+    if (hostTabBar(&mine) != sender() || index != mine)
+        return;
+    // The click switches the dock tab after this signal: focus once it shows.
+    QTimer::singleShot(0, this, [this]() { focusCurrentComposer(); });
+}
+
+void AiAgentDock::showNotStarted(const QString &participant)
+{
+    if (!m_notStartedPage) {
+        m_notStartedPage = new QWidget(m_pages);
+        auto *layout = new QVBoxLayout(m_notStartedPage);
+        layout->setContentsMargins(16, 16, 16, 16);
+        layout->addStretch(1);
+        m_notStartedText = new QLabel(m_notStartedPage);
+        m_notStartedText->setWordWrap(true);
+        m_notStartedText->setAlignment(Qt::AlignCenter);
+        m_notStartedText->setTextFormat(Qt::PlainText);
+        m_notStartedText->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        layout->addWidget(m_notStartedText);
+        layout->addStretch(2);
+        m_pages->addWidget(m_notStartedPage);
+    }
+    const AcpTeam::Definition team = AcpTeam::fromJson(teamOfRun(m_teamTabRun));
+    QString text = tr("%1 has not started yet.").arg(participant) + QStringLiteral("\n\n")
+        + tr("It starts the first time the orchestrator sends it a message.");
+    if (const AcpTeam::Member *member = AcpTeam::member(team, participant); member && !member->job.trimmed().isEmpty())
+        text += QStringLiteral("\n\n") + tr("Job:") + QLatin1Char('\n') + member->job.trimmed();
+    m_notStartedText->setText(text);
+    m_notStartedFor = participant;
+    m_pages->setCurrentWidget(m_notStartedPage);
+    pushStripSnapshots();
 }
 
 void AiAgentDock::markSessionUnattended(const QString &sessionId)

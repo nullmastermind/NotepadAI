@@ -1427,8 +1427,22 @@ MainWindow::MainWindow(NotepadNextApplication *app) :
                 ? app->getAiAgentManager()->registry()
                 : new AcpAgentRegistry(app->getSettings(), this);
             dlg = new AcpAgentSettingsDialog(registry, app->getSettings(), this);
+            dlg->setOpenTerminalHandler([this, registry](const QString &agentId) {
+                if (!registry->contains(agentId))
+                    return;
+                QString error;
+                TerminalDock *dock = openAgentTerminal(registry->agent(agentId), QString(), &error);
+                if (!dock) {
+                    QMessageBox::warning(this, tr("Open Terminal"),
+                                         error.isEmpty() ? tr("The terminal could not start.") : error);
+                    return;
+                }
+                // The terminal is behind the dialog: bring the main window forward.
+                raise();
+                activateWindow();
+            });
             if (AcpTeamManager *teams = app->getAiTeamManager())
-                dlg->addTeamsPage(teams->registry());
+                dlg->addTeamsPage(teams->registry(), app->getAiAgentManager());
             dlg->setAttribute(Qt::WA_DeleteOnClose);
         }
 
@@ -4134,6 +4148,24 @@ void MainWindow::setActiveWorkspace(FolderAsWorkspaceDock *dock)
     m_activeWorkspace = dock;
     CrashContext::setActiveWorkspaceRoot(currentWorkspaceRoot());
     emit activeWorkspaceChanged(dock, oldDock);
+}
+
+TerminalDock *MainWindow::openAgentTerminal(const AcpAgentDefinition &agent, const QString &cwd, QString *error)
+{
+    QString dir = cwd;
+    if (dir.isEmpty()) {
+        const QString root = currentWorkspaceRoot();
+        // An SSH workspace's folder is not on this machine.
+        if (!root.isEmpty() && !remote::isSshUri(root))
+            dir = TerminalCwdResolver::resolveWorkspace(root);
+        if (dir.isEmpty())
+            dir = QDir::homePath();
+    }
+    QStringList env;
+    env.reserve(agent.env.size());
+    for (auto it = agent.env.constBegin(); it != agent.env.constEnd(); ++it)
+        env.append(it.key() + QLatin1Char('=') + it.value());
+    return terminalManager->openTerminalWithEnv(dir, env, agent.name, error);
 }
 
 QString MainWindow::currentWorkspaceRoot() const

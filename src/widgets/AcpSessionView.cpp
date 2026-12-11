@@ -24,6 +24,7 @@
 #include "AcpConversationCopy.h"
 #include "AcpDiffStat.h"
 #include "AcpImageAttachmentList.h"
+#include "AcpModelCatalog.h"
 #include "AcpMessageWidget.h"
 #include "AcpPermissionPrompt.h"
 #include "AcpPlanWidget.h"
@@ -34,6 +35,7 @@
 #include "AcpToolCallCard.h"
 #include "AcpTurnFoldRow.h"
 #include "ChatFont.h"
+#include "ComposerMention.h"
 #include "AcpTranscriptTruncation.h"
 #include "AcpUsageIndicator.h"
 #include "AiAgentDock.h"
@@ -145,26 +147,9 @@ AcpProtocol::AcpToolCallUpdate cardUpdateFrom(const AcpProtocol::AcpToolCall &tc
     return upd;
 }
 
-bool isEffortConfigOption(const AcpProtocol::AcpConfigOption &opt)
-{
-    const QString idLower = opt.id.toLower();
-    const QString catLower = opt.category.toLower();
-    const QString nameLower = opt.name.toLower();
-    return idLower.contains(QLatin1String("effort"))
-        || idLower.contains(QLatin1String("reasoning"))
-        || catLower.contains(QLatin1String("thought"))
-        || catLower.contains(QLatin1String("reasoning"))
-        || nameLower.contains(QLatin1String("effort"))
-        || nameLower.contains(QLatin1String("reasoning"));
-}
-
-bool isModelConfigOption(const AcpProtocol::AcpConfigOption &opt)
-{
-    const QString idLower = opt.id.toLower();
-    const QString catLower = opt.category.toLower();
-    return idLower == QLatin1String("model")
-        || catLower == QLatin1String("model");
-}
+// One definition with the model catalog a team's Fetch models reads.
+using AcpModelCatalog::isEffortConfigOption;
+using AcpModelCatalog::isModelConfigOption;
 
 QString baseModelId(const QString &modelId)
 {
@@ -727,6 +712,11 @@ void AcpSessionView::buildUi()
             hideCommandPopup();
             return true;
         case Qt::Key_Space:
+            // A mention ends at a space as typed: "@ " is no name to complete.
+            if (m_completionTrigger == QLatin1Char('@')) {
+                hideCommandPopup();
+                return false;
+            }
             acceptCommandCompletion();
             return true;
         default:
@@ -3482,7 +3472,7 @@ void AcpSessionView::dispatchPrompt(const QString &text,
     }
     QString wire = applyNewWorktreeInstruction(wireText.isEmpty() ? text : wireText);
     if (m_wireDecorator)
-        wire = m_wireDecorator(wire);
+        wire = m_wireDecorator(wire, marker);
     m_model->appendUserMessage(text, images, fromGoalAgent, marker);
     QList<QPair<QByteArray, QString>> imageList;
     imageList.reserve(images.size());
@@ -3890,14 +3880,25 @@ void AcpSessionView::applySavedPreferences()
     const QString modelPrefKey = m_modelConfigOptionId.isEmpty()
         ? QStringLiteral("model") : m_modelConfigOptionId;
     const bool carry = m_carry.valid;
-    const Selection want = carry ? m_carry
-        : Selection{m_registry->agentPreference(agentId, modelPrefKey),
-                    m_registry->agentPreference(agentId, QStringLiteral("mode")),
-                    m_effortConfigOptionId.isEmpty()
-                        ? QString()
-                        : m_registry->agentPreference(agentId, m_effortConfigOptionId),
-                    true};
+    const Selection defaults{m_registry->agentPreference(agentId, modelPrefKey),
+                             m_registry->agentPreference(agentId, QStringLiteral("mode")),
+                             m_effortConfigOptionId.isEmpty()
+                                 ? QString()
+                                 : m_registry->agentPreference(agentId, m_effortConfigOptionId),
+                             true};
+    Selection want = carry ? m_carry : defaults;
+    if (carry && m_carryFillsDefaults) {
+        if (want.model.isEmpty())
+            want.model = defaults.model;
+        if (want.mode.isEmpty())
+            want.mode = defaults.mode;
+        if (want.effort.isEmpty())
+            want.effort = defaults.effort;
+    }
+    const QString wantModeName = carry ? m_carryModeName : QString();
     m_carry = {};
+    m_carryFillsDefaults = false;
+    m_carryModeName.clear();
 
     // Model: send only if the saved id exists in the catalog and differs.
     // Config-option-backed pickers (Claude Code) restore via session/set_config.
@@ -3937,12 +3938,16 @@ void AcpSessionView::applySavedPreferences()
     // Mode.
     const QString savedMode = want.mode;
     if (!savedMode.isEmpty() && savedMode != m_model->currentModeId()) {
-        for (const auto &m : m_model->availableModes()) {
-            if (m.id == savedMode) {
-                m_connection->setMode(savedMode);
-                break;
-            }
+        const auto &modes = m_model->availableModes();
+        auto it = std::find_if(modes.cbegin(), modes.cend(), [&](const auto &m) { return m.id == savedMode; });
+        // Another agent's mode (a team member on a different agent): by name.
+        if (it == modes.cend() && !wantModeName.isEmpty()) {
+            it = std::find_if(modes.cbegin(), modes.cend(), [&](const auto &m) {
+                return m.name.compare(wantModeName, Qt::CaseInsensitive) == 0;
+            });
         }
+        if (it != modes.cend() && it->id != m_model->currentModeId())
+            m_connection->setMode(it->id);
     }
 
     // Effort / reasoning level: keyed by the matched config-option id. A level
@@ -4560,9 +4565,11 @@ void AcpSessionView::filterCommandPopup()
     if (!m_input || !m_model) { hideCommandPopup(); return; }
     const QString text = m_input->toPlainText();
 
-    if (text.contains(QLatin1Char('\n'))
+    // Past the command name ("/review @dev") only a mention can be completing.
+    if (text.contains(QLatin1Char('\n')) || text.contains(QLatin1Char(' '))
         || !(text.startsWith(QLatin1Char('/')) || text.startsWith(QLatin1Char('$')))) {
-        hideCommandPopup();
+        if (!filterMentionPopup(text))
+            hideCommandPopup();
         return;
     }
 
@@ -4629,6 +4636,68 @@ void AcpSessionView::appendCompletionItem(const QString &label, const QString &v
     item->setData(Qt::UserRole, value);
 }
 
+bool AcpSessionView::filterMentionPopup(const QString &text)
+{
+    if (m_mentionCandidates.isEmpty() || !m_commandPopup || !m_input)
+        return false;
+    const std::optional<ComposerMention::Token> token =
+        ComposerMention::tokenAt(text, m_input->textCursor().position());
+    if (!token)
+        return false;
+    const QString prefix = token->prefix.toLower();
+    m_completionTrigger = QLatin1Char('@');
+    m_commandPopup->clear();
+    auto add = [this](const MentionCandidate &c) {
+        QString label = QStringLiteral("@") + c.name;
+        if (!c.detail.isEmpty())
+            label += QStringLiteral("  ") + c.detail;
+        appendCompletionItem(label, c.name);
+    };
+    // Names that start with what was typed first, then names that contain it.
+    for (const MentionCandidate &c : std::as_const(m_mentionCandidates)) {
+        if (c.name.startsWith(prefix))
+            add(c);
+    }
+    for (const MentionCandidate &c : std::as_const(m_mentionCandidates)) {
+        if (!prefix.isEmpty() && !c.name.startsWith(prefix) && c.name.contains(prefix))
+            add(c);
+    }
+    if (m_commandPopup->count() == 0)
+        return false;
+    m_commandPopup->setCurrentRow(0);
+    m_commandPopup->show();
+    resizeCommandPopup();
+    return true;
+}
+
+void AcpSessionView::setMentionCandidates(QVector<MentionCandidate> candidates)
+{
+    if (candidates == m_mentionCandidates)
+        return;
+    m_mentionCandidates = std::move(candidates);
+    if (m_commandPopup && m_commandPopup->isVisible() && m_completionTrigger == QLatin1Char('@'))
+        filterCommandPopup();
+}
+
+void AcpSessionView::setSpawnSelection(const SpawnSelection &selection)
+{
+    m_carry = {selection.model, selection.mode, selection.effort, true};
+    m_carryFillsDefaults = true;
+    m_carryModeName = selection.modeName;
+    // Normally set before the agent reports its catalogs; if they came first,
+    // apply now.
+    if (m_savedPrefsApplied) {
+        m_savedPrefsApplied = false;
+        applySavedPreferences();
+    }
+}
+
+void AcpSessionView::focusComposer()
+{
+    if (m_input && m_input->isEnabled() && m_input->isVisible())
+        m_input->setFocus(Qt::OtherFocusReason);
+}
+
 void AcpSessionView::acceptCommandCompletion()
 {
     if (!m_commandPopup || !m_commandPopup->isVisible()) return;
@@ -4636,6 +4705,21 @@ void AcpSessionView::acceptCommandCompletion()
     if (!item || item->isHidden()) { hideCommandPopup(); return; }
 
     const QString name = item->data(Qt::UserRole).toString();
+    if (m_completionTrigger == QLatin1Char('@')) {
+        // Replace just the mention being typed; the rest of the text stays.
+        QTextCursor cur = m_input->textCursor();
+        const int end = cur.position();
+        const std::optional<ComposerMention::Token> token = ComposerMention::tokenAt(m_input->toPlainText(), end);
+        hideCommandPopup();
+        if (!token)
+            return;
+        cur.setPosition(static_cast<int>(token->at));
+        cur.setPosition(end, QTextCursor::KeepAnchor);
+        cur.insertText(QStringLiteral("@") + name + QStringLiteral(" "));
+        m_input->setTextCursor(cur);
+        hideCommandPopup(); // the insert re-filtered; no mention ends at the cursor now
+        return;
+    }
     const QChar trigger = m_completionTrigger == QLatin1Char('$')
         ? QLatin1Char('$')
         : QLatin1Char('/');

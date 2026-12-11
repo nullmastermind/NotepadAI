@@ -911,6 +911,8 @@ target_sources(test_acp_agent_manager PRIVATE
     ${CMAKE_SOURCE_DIR}/src/ProfileScope.h
     ${CMAKE_SOURCE_DIR}/src/docks/AiAgentDock.cpp
     ${CMAKE_SOURCE_DIR}/src/docks/AiAgentDock.h
+    ${CMAKE_SOURCE_DIR}/src/AcpTeam.cpp
+    ${CMAKE_SOURCE_DIR}/src/AcpTeam.h
     ${CMAKE_SOURCE_DIR}/src/widgets/AcpImageAttachmentList.cpp
     ${CMAKE_SOURCE_DIR}/src/widgets/AcpImageAttachmentList.h
     ${CMAKE_SOURCE_DIR}/src/widgets/AcpMessageWidget.cpp
@@ -1026,6 +1028,8 @@ target_sources(test_acp_agent_exit_restart PRIVATE
     ${CMAKE_SOURCE_DIR}/src/ProfileScope.h
     ${CMAKE_SOURCE_DIR}/src/docks/AiAgentDock.cpp
     ${CMAKE_SOURCE_DIR}/src/docks/AiAgentDock.h
+    ${CMAKE_SOURCE_DIR}/src/AcpTeam.cpp
+    ${CMAKE_SOURCE_DIR}/src/AcpTeam.h
     ${CMAKE_SOURCE_DIR}/src/widgets/AcpImageAttachmentList.cpp
     ${CMAKE_SOURCE_DIR}/src/widgets/AcpImageAttachmentList.h
     ${CMAKE_SOURCE_DIR}/src/widgets/AcpMessageWidget.cpp
@@ -1133,6 +1137,8 @@ target_sources(test_acp_dock_close_event PRIVATE
     ${CMAKE_SOURCE_DIR}/src/DataPaths.h
     ${CMAKE_SOURCE_DIR}/src/docks/AiAgentDock.cpp
     ${CMAKE_SOURCE_DIR}/src/docks/AiAgentDock.h
+    ${CMAKE_SOURCE_DIR}/src/AcpTeam.cpp
+    ${CMAKE_SOURCE_DIR}/src/AcpTeam.h
     ${CMAKE_SOURCE_DIR}/src/widgets/AcpImageAttachmentList.cpp
     ${CMAKE_SOURCE_DIR}/src/widgets/AcpImageAttachmentList.h
     ${CMAKE_SOURCE_DIR}/src/widgets/AcpMessageWidget.cpp

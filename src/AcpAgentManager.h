@@ -30,8 +30,10 @@
 #include <QVector>
 
 #include <functional>
+#include <optional>
 
 #include "AcpConnection.h" // AcpConnection::RemoteChannelBuilder
+#include "AcpModelCatalog.h"
 #include "AcpSessionModel.h" // AcpSessionModel::TeamInfo
 
 class QThread;
@@ -116,6 +118,17 @@ public:
                            remote::ExecutionContext *context = nullptr,
                            bool raiseNewSession = true,
                            const OpenOptions *options = nullptr);
+
+    // Fetch models (Teams tab, Control API ai.agentModels): starts `agentId`
+    // locally in `workingDirectory` with no session of the user's, reads the
+    // models and effort levels its new session offers, then stops it (90 s at
+    // most). One fetch per agent at a time: later callers join it. `done` runs
+    // once, unless `context` is gone by then. A fetched catalog is cached.
+    using ModelCatalogDone = std::function<void(const AcpModelCatalog::Catalog &catalog, const QString &error)>;
+    void fetchModelCatalog(const QString &agentId, const QString &workingDirectory, QObject *context,
+                           ModelCatalogDone done);
+    // The catalog last fetched for `agentId`, if any.
+    std::optional<AcpModelCatalog::Catalog> cachedModelCatalog(const QString &agentId) const;
 
     // Spawn an agent with no dock (no chat UI). After initialize, sends `prompt`
     // and tears the session down when the turn ends, the process exits, or an
@@ -231,6 +244,16 @@ private slots:
     void onDockDestroyed(QObject *obj);
 
 private:
+    struct CatalogWaiter
+    {
+        QPointer<QObject> context;
+        ModelCatalogDone done;
+    };
+    QHash<QString, QVector<CatalogWaiter>> m_catalogWaiters; // agent id -> callers of the fetch running
+    QHash<QString, AcpModelCatalog::Catalog> m_modelCatalogs; // agent id -> last fetched
+    void finishModelCatalogFetch(const QString &agentId, const AcpModelCatalog::Catalog &catalog,
+                                 const QString &error);
+
     struct Session
     {
         AcpConnection *connection = nullptr;

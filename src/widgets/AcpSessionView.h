@@ -221,10 +221,33 @@ public:
     void offerIdlePrompt();
     // Rewrites the wire text of every prompt sent (the team briefing rides on
     // the first one). The bubble keeps the original text.
-    void setWireDecorator(std::function<QString(const QString &)> decorator)
+    void setWireDecorator(std::function<QString(const QString &wireText, const QString &marker)> decorator)
     {
         m_wireDecorator = std::move(decorator);
     }
+    // Who "@" offers in the composer (team members); empty = no "@" popup.
+    struct MentionCandidate
+    {
+        QString name;   // inserted as "@name"
+        QString detail; // shown beside it (the member's job)
+        bool operator==(const MentionCandidate &) const = default;
+    };
+    void setMentionCandidates(QVector<MentionCandidate> candidates);
+    const QVector<MentionCandidate> &mentionCandidates() const { return m_mentionCandidates; }
+    // Keyboard focus to the chat input (a tab of the session was clicked).
+    void focusComposer();
+    // What a session opened on someone else's behalf starts on (a team member:
+    // the orchestrator's permission mode, the team's model / effort). Empty
+    // fields take the agent defaults. Applied once, when the agent's catalogs
+    // arrive; a mode the agent lacks by id is matched by name.
+    struct SpawnSelection
+    {
+        QString model;
+        QString effort;
+        QString mode;
+        QString modeName;
+    };
+    void setSpawnSelection(const SpawnSelection &selection);
 
 signals:
     // A prompt went to the agent (marker empty and not from the goal agent:
@@ -503,6 +526,8 @@ private:
     void acceptCommandCompletion();
     void appendCommandItem(const AcpProtocol::AcpCommandInfo &cmd);
     void appendCompletionItem(const QString &label, const QString &value);
+    // The "@" popup for the mention the cursor is in; false when there is none.
+    bool filterMentionPopup(const QString &text);
     QString owningDockWorkingDirectory() const;
     QString resolveSkillsDirectory(const QString &workingDirectory) const;
     QStringList cachedSkillNames();
@@ -564,7 +589,8 @@ private:
     AcpPromptQueueStrip *m_queueStrip = nullptr;
     bool m_flushQueuedScheduled = false;
     std::function<std::optional<IdlePrompt>()> m_idlePromptSupplier;
-    std::function<QString(const QString &)> m_wireDecorator;
+    std::function<QString(const QString &, const QString &)> m_wireDecorator;
+    QVector<MentionCandidate> m_mentionCandidates;
     QPushButton *m_sendBtn = nullptr;
     QPushButton *m_cancelBtn = nullptr;
     QToolButton *m_attachBtn = nullptr;
@@ -681,6 +707,10 @@ private:
     // The session's own selection to re-apply on its next agent process
     // (Switch agent, restored session); consumed by applySavedPreferences.
     Selection m_carry;
+    // setSpawnSelection: m_carry's empty fields take the agent defaults, and
+    // its mode may be matched by this name.
+    bool m_carryFillsDefaults = false;
+    QString m_carryModeName;
     // A restored effort the agent does not offer yet: omp lists thinking levels
     // per model, so it waits for the restored model's switch to land, then is
     // set (applyPendingEffort). Meanwhile the effort the agent reports is its

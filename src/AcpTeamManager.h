@@ -141,6 +141,8 @@ private:
     void refreshExternalWork(Run &run);
     bool membersWorking(const Run &run) const;
     QString wireWithBriefing(const QString &runId, const QString &participant, const QString &wire);
+    // The prompt plus a note naming the team members it "@"-mentions.
+    QString wireWithMentions(const QString &runId, const QString &participant, const QString &wire) const;
     void endRun(const QString &runId, bool closeMembers);
 
     QPointer<AcpAgentManager> m_agents;
