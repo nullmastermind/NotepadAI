@@ -26,8 +26,8 @@ QString header(const AcpTeamRouter::Message &m)
     if (m.notice)
         return QStringLiteral("Note from `%1`:").arg(m.from);
     if (m.autoReply) {
-        return QStringLiteral("Auto reply from `%1` (its turn ended without messaging you; this is its last "
-                              "reply):")
+        return QStringLiteral("Auto reply from `%1` (its turn ended without sending any message; this is its "
+                              "last reply):")
             .arg(m.from);
     }
     return QStringLiteral("Message from `%1`:").arg(m.from);
@@ -42,8 +42,9 @@ QString rules(bool orchestrator)
         "- A message never waits for an answer. It reaches its recipient as a new prompt between their "
         "turns. When you need replies, end your turn; each reply comes to you as a new prompt "
         "(\"Message from `x`\").\n"
-        "- If someone ends a turn your message started without messaging you back, their last reply is "
-        "sent to you automatically (\"Auto reply\").\n"
+        "- If a member ends a turn that team messages started without sending any message, its last reply "
+        "is sent to `orchestrator` automatically (\"Auto reply\"). Nothing else is ever sent "
+        "automatically.\n"
         "- Never wait inside a turn (no sleep or polling loops). Do not send a message only to thank or "
         "acknowledge.\n"
         "- Everyone works in the same folder: split work so two people never edit the same files at "
@@ -160,9 +161,9 @@ AcpTeamRouter::Outcome AcpTeamRouter::send(const QString &from, const QString &t
         out.reset.append(to);
     }
     deliverTo(record(m), &out);
-    // A reply to someone this turn owes one: no auto reply for them.
+    // Any message sent during the turn reports it: no auto reply.
     if (auto it = m_awaiting.find(from); it != m_awaiting.end())
-        it->removeAll(to);
+        it->clear();
 
     if (!m.notice)
         countMessage(nowMs, &out);
@@ -260,9 +261,13 @@ std::optional<AcpTeamRouter::Delivery> AcpTeamRouter::takeDelivery(const QString
     Delivery d;
     QStringList parts;
     parts.reserve(waiting.size());
-    // An auto reply answers a turn and owes nothing back; owing one would have
-    // two sessions auto-reply to each other forever.
-    QStringList owedNow;
+    // Only a member's turn can owe an auto reply, and only to the orchestrator:
+    // the orchestrator's reply text is for the user, and members never hear
+    // from each other automatically. An auto reply owes nothing back (the
+    // orchestrator owes nothing anyway), so two sessions never auto-reply to
+    // each other forever.
+    const bool toOrchestrator = name == kOrchestrator;
+    QStringList answering; // senders of real messages this turn answers
     for (const Message &m : waiting) {
         parts.append(header(m) + QLatin1Char('\n') + m.body.trimmed());
         if (!m.passive)
@@ -271,27 +276,31 @@ std::optional<AcpTeamRouter::Delivery> AcpTeamRouter::takeDelivery(const QString
             continue;
         if (!d.senders.contains(m.from))
             d.senders.append(m.from);
-        if (!m.autoReply && !owedNow.contains(m.from))
-            owedNow.append(m.from);
+        if (!toOrchestrator && !m.autoReply && !answering.contains(m.from))
+            answering.append(m.from);
     }
     d.display = parts.join(QStringLiteral("\n\n"));
     QString footer;
-    if (!owedNow.isEmpty()) {
+    if (toOrchestrator) {
+        footer = QStringLiteral("\n\n[NotepadAI note, not part of the messages] Your reply text here goes to the "
+                                "user only. Members hear from you only through send_message.");
+    } else if (!answering.isEmpty()) {
         QStringList quoted;
-        for (const QString &s : std::as_const(owedNow))
+        for (const QString &s : std::as_const(answering))
             quoted.append(QLatin1Char('`') + s + QLatin1Char('`'));
         footer = QStringLiteral("\n\n[NotepadAI note, not part of the messages] Answer with send_message (to %1) "
                                 "where an answer is needed. Your reply text here reaches nobody, unless you "
-                                "end this turn without messaging them: then your last reply is sent to them.")
+                                "end this turn without sending any message: then your last reply is sent to "
+                                "`orchestrator`.")
                      .arg(quoted.join(QStringLiteral(", ")));
     }
     d.wire = d.display + footer;
-    // The turn this delivery starts owes these senders a reply. Senders still
-    // owed one by an earlier turn that never ended (agent gone) are kept.
-    QStringList &owed = m_awaiting[name];
-    for (const QString &s : std::as_const(owedNow)) {
-        if (!owed.contains(s))
-            owed.append(s);
+    // The turn this delivery starts answers these senders. Senders of an
+    // earlier turn that never ended (agent gone) are kept.
+    QStringList &open = m_awaiting[name];
+    for (const QString &s : std::as_const(answering)) {
+        if (!open.contains(s))
+            open.append(s);
     }
     return d;
 }
@@ -324,25 +333,31 @@ AcpTeamRouter::Outcome AcpTeamRouter::turnEnded(const QString &name, TurnEnd end
     const auto it = m_awaiting.find(name);
     if (it == m_awaiting.end())
         return out;
-    const QStringList owed = std::exchange(*it, {});
+    const QStringList answering = std::exchange(*it, {});
     m_awaiting.erase(it);
-    if (owed.isEmpty())
+    // Empty: the orchestrator's turn, or the member sent a message this turn.
+    if (answering.isEmpty() || name == kOrchestrator)
         return out;
-    const QString body = autoReplyBody(end, lastReply);
-    for (const QString &to : owed) {
-        if (!isParticipant(to))
-            continue;
-        Message m;
-        m.atMs = nowMs;
-        m.from = name;
-        m.to = to;
-        m.body = body;
-        m.autoReply = true;
-        const Message &kept = record(m);
-        deliverTo(kept, &out);
-        out.sent.append(kept);
-        countMessage(nowMs, &out);
+    QString body = autoReplyBody(end, lastReply);
+    // Tell the orchestrator whose messages went unanswered when they were
+    // not (only) its own.
+    if (answering != QStringList{QString(kOrchestrator)}) {
+        QStringList quoted;
+        quoted.reserve(answering.size());
+        for (const QString &s : answering)
+            quoted.append(QLatin1Char('`') + s + QLatin1Char('`'));
+        body = QStringLiteral("(The turn answered messages from %1.)\n").arg(quoted.join(QStringLiteral(", "))) + body;
     }
+    Message m;
+    m.atMs = nowMs;
+    m.from = name;
+    m.to = QString(kOrchestrator);
+    m.body = body;
+    m.autoReply = true;
+    const Message &kept = record(m);
+    deliverTo(kept, &out);
+    out.sent.append(kept);
+    countMessage(nowMs, &out);
     return out;
 }
 

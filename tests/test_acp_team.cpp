@@ -108,6 +108,7 @@ private slots:
     void router_autoReplyWhenNoMessageBack();
     void router_autoReplyOnCancelAndExit();
     void router_autoReplyOwesNothingBack();
+    void router_orchestratorNeverAutoReplies();
     void router_turnEndedWithoutTurnDoesNothing();
     void router_passiveNoteRidesNextDelivery();
     void router_pendingSenders();
@@ -687,20 +688,39 @@ void TestAcpTeam::router_replyCancelsAutoReply()
 
 void TestAcpTeam::router_autoReplyWhenNoMessageBack()
 {
+    // Only the orchestrator hears automatically, even about a member's message.
     AcpTeamRouter r(sampleTeam());
     r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("Build"), kNow);
     r.send(QStringLiteral("tester"), QStringLiteral("backend"), QStringLiteral("Port?"), kNow);
-    r.takeDelivery(QStringLiteral("backend"));
-    r.send(QStringLiteral("backend"), QStringLiteral("tester"), QStringLiteral("8080"), kNow);
-    const auto out = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Completed,
-                                 QStringLiteral("Built the API on 8080."), kNow);
+    const auto delivered = r.takeDelivery(QStringLiteral("backend"));
+    QVERIFY(delivered->wire.contains(QStringLiteral("then your last reply is sent to `orchestrator`")));
+    auto out = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Completed,
+                           QStringLiteral("Built the API on 8080."), kNow);
     QCOMPARE(out.sent.size(), 1);
     QCOMPARE(out.sent.first().to, QStringLiteral("orchestrator"));
     QVERIFY(out.sent.first().autoReply);
-    QCOMPARE(out.sent.first().body, QStringLiteral("Built the API on 8080."));
+    QCOMPARE(out.sent.first().body, QStringLiteral("(The turn answered messages from `orchestrator`, `tester`.)\n"
+                                                   "Built the API on 8080."));
     QCOMPARE(out.wake, QStringList{QStringLiteral("orchestrator")});
+    QVERIFY(!r.hasDeliverable(QStringLiteral("tester")));
     const auto d = r.takeDelivery(QStringLiteral("orchestrator"));
     QVERIFY(d->display.startsWith(QStringLiteral("Auto reply from `backend`")));
+
+    // A member-only turn reports to the orchestrator too.
+    r.send(QStringLiteral("tester"), QStringLiteral("backend"), QStringLiteral("Port?"), kNow);
+    r.takeDelivery(QStringLiteral("backend"));
+    out = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Completed, QStringLiteral("8080"), kNow);
+    QCOMPARE(out.sent.size(), 1);
+    QCOMPARE(out.sent.first().to, QStringLiteral("orchestrator"));
+    QVERIFY(!r.hasDeliverable(QStringLiteral("tester")));
+
+    // Any message sent during the turn, to anyone, counts as reporting.
+    r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("Build more"), kNow);
+    r.takeDelivery(QStringLiteral("backend"));
+    r.send(QStringLiteral("backend"), QStringLiteral("tester"), QStringLiteral("Please test"), kNow);
+    out = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Completed, QStringLiteral("x"), kNow);
+    QVERIFY(out.sent.isEmpty());
+    QVERIFY(!r.inTurn(QStringLiteral("backend")));
 }
 
 void TestAcpTeam::router_autoReplyOnCancelAndExit()
@@ -721,33 +741,53 @@ void TestAcpTeam::router_autoReplyOnCancelAndExit()
 
 void TestAcpTeam::router_autoReplyOwesNothingBack()
 {
-    // backend reports to the orchestrator, whose turn answers only the user:
-    // backend gets an auto reply, and that auto reply must not owe one back.
+    // backend asks tester, whose turn ends without sending anything: the auto
+    // reply goes to the orchestrator (never to backend), and owes nothing back.
     AcpTeamRouter r(sampleTeam(0));
-    r.send(QStringLiteral("backend"), QStringLiteral("orchestrator"), QStringLiteral("Done."), kNow);
-    r.takeDelivery(QStringLiteral("orchestrator"));
-    auto out = r.turnEnded(QStringLiteral("orchestrator"), AcpTeamRouter::TurnEnd::Completed,
-                           QStringLiteral("Thanks, user."), kNow);
+    r.send(QStringLiteral("backend"), QStringLiteral("tester"), QStringLiteral("Port?"), kNow);
+    r.takeDelivery(QStringLiteral("tester"));
+    auto out = r.turnEnded(QStringLiteral("tester"), AcpTeamRouter::TurnEnd::Completed, QStringLiteral("8080"), kNow);
     QCOMPARE(out.sent.size(), 1);
-    QCOMPARE(out.sent.first().to, QStringLiteral("backend"));
-    const auto d = r.takeDelivery(QStringLiteral("backend"));
+    QCOMPARE(out.sent.first().to, QStringLiteral("orchestrator"));
+    QCOMPARE(out.sent.first().body, QStringLiteral("(The turn answered messages from `backend`.)\n8080"));
+    QVERIFY(!r.hasDeliverable(QStringLiteral("backend")));
+    const auto d = r.takeDelivery(QStringLiteral("orchestrator"));
     QVERIFY(d);
-    QCOMPARE(d->senders, QStringList{QStringLiteral("orchestrator")});
+    QCOMPARE(d->senders, QStringList{QStringLiteral("tester")});
     QVERIFY(!d->wire.contains(QStringLiteral("Answer with send_message")));
-    out = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Completed, QStringLiteral("OK."), kNow);
+    out = r.turnEnded(QStringLiteral("orchestrator"), AcpTeamRouter::TurnEnd::Completed, QStringLiteral("OK."), kNow);
     QVERIFY(out.sent.isEmpty());
     QVERIFY(out.wake.isEmpty());
+    QVERIFY(!r.hasDeliverable(QStringLiteral("tester")));
+}
 
-    // Mixed: a real message alongside an auto reply still owes its sender.
-    r.send(QStringLiteral("tester"), QStringLiteral("backend"), QStringLiteral("Port?"), kNow);
-    r.send(QStringLiteral("backend"), QStringLiteral("orchestrator"), QStringLiteral("More."), kNow);
+void TestAcpTeam::router_orchestratorNeverAutoReplies()
+{
+    // A member reports to the orchestrator, whose turn answers only the user:
+    // the member gets nothing back automatically, for any kind of turn end.
+    AcpTeamRouter r(sampleTeam(0));
+    for (const auto end : {AcpTeamRouter::TurnEnd::Completed, AcpTeamRouter::TurnEnd::Cancelled,
+                           AcpTeamRouter::TurnEnd::Failed}) {
+        r.send(QStringLiteral("backend"), QStringLiteral("orchestrator"), QStringLiteral("Done."), kNow);
+        const auto d = r.takeDelivery(QStringLiteral("orchestrator"));
+        QVERIFY(d);
+        QCOMPARE(d->senders, QStringList{QStringLiteral("backend")});
+        QVERIFY(!d->wire.contains(QStringLiteral("Answer with send_message")));
+        QVERIFY(d->wire.contains(QStringLiteral("goes to the user only")));
+        QVERIFY(r.inTurn(QStringLiteral("orchestrator")));
+        const auto out = r.turnEnded(QStringLiteral("orchestrator"), end, QStringLiteral("Thanks, user."), kNow);
+        QVERIFY(out.sent.isEmpty());
+        QVERIFY(out.wake.isEmpty());
+        QVERIFY(!r.inTurn(QStringLiteral("orchestrator")));
+        QVERIFY(!r.hasDeliverable(QStringLiteral("backend")));
+    }
+    r.send(QStringLiteral("backend"), QStringLiteral("orchestrator"), QStringLiteral("Done."), kNow);
     r.takeDelivery(QStringLiteral("orchestrator"));
-    r.turnEnded(QStringLiteral("orchestrator"), AcpTeamRouter::TurnEnd::Completed, QStringLiteral("x"), kNow);
-    const auto mixed = r.takeDelivery(QStringLiteral("backend"));
-    QVERIFY(mixed->wire.contains(QStringLiteral("(to `tester`)")));
-    out = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Completed, QStringLiteral("8080"), kNow);
-    QCOMPARE(out.sent.size(), 1);
-    QCOMPARE(out.sent.first().to, QStringLiteral("tester"));
+    QVERIFY(r.sessionGone(QStringLiteral("orchestrator"), kNow).sent.isEmpty());
+
+    // The briefing says so to both sides.
+    QVERIFY(r.preamble(QStringLiteral("backend")).contains(QStringLiteral("Nothing else is ever sent automatically")));
+    QVERIFY(r.preamble(QStringLiteral("orchestrator")).contains(QStringLiteral("is sent to `orchestrator`")));
 }
 
 void TestAcpTeam::router_turnEndedWithoutTurnDoesNothing()
@@ -978,7 +1018,10 @@ void TestAcpTeam::router_freshEdgeCases()
     QVERIFY(r.send(QStringLiteral("orchestrator"), QStringLiteral("backend"), QStringLiteral("AfterCancel"), kNow, true)
                 .error.isEmpty());
     const auto cancelled = r.turnEnded(QStringLiteral("backend"), AcpTeamRouter::TurnEnd::Cancelled, QString(), kNow);
-    QCOMPARE(cancelled.sent.size(), 2); // owes orchestrator and tester
+    QCOMPARE(cancelled.sent.size(), 1); // only the orchestrator, naming both senders
+    QCOMPARE(cancelled.sent.first().to, QStringLiteral("orchestrator"));
+    QVERIFY(cancelled.sent.first().body.startsWith(
+        QStringLiteral("(The turn answered messages from `orchestrator`, `tester`.)\n")));
     QVERIFY(r.resetDue(QStringLiteral("backend")));
     QVERIFY(r.takeReset(QStringLiteral("backend")));
     const auto afterCancel = r.takeDelivery(QStringLiteral("backend"));

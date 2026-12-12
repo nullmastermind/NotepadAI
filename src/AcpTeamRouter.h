@@ -104,8 +104,9 @@ public:
     // Who `name`'s undelivered messages are from (NotepadAI notes excluded),
     // first-seen order.
     QStringList pendingSenders(const QString &name) const;
-    // Takes all of `name`'s waiting messages as one prompt and opens its turn: until
-    // turnEnded, a sender it does not message back is owed an auto reply.
+    // Takes all of `name`'s waiting messages as one prompt and opens its turn. A
+    // member turn that ends without sending any message auto-replies to the
+    // orchestrator; the orchestrator's turn never does (its text is for the user).
     std::optional<Delivery> takeDelivery(const QString &name);
     bool inTurn(const QString &name) const { return m_awaiting.contains(name); }
     // The turn takeDelivery opened is over. `lastReply` is its last agent
@@ -137,7 +138,8 @@ private:
     AcpTeam::Definition m_team;
     QStringList m_participants;
     QHash<QString, QVector<Message>> m_inbox; // undelivered team messages per recipient
-    // name -> senders its open turn still owes a reply, in delivery order.
+    // name -> senders its open turn answers, in delivery order; cleared once it
+    // sends any message (always empty for the orchestrator).
     QHash<QString, QStringList> m_awaiting;
     QSet<QString> m_resetDue; // members whose session starts over before the next delivery
     QVector<Message> m_log;
