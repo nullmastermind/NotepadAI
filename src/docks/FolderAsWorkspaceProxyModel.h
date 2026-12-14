@@ -67,6 +67,7 @@ public:
     // path / dir-ness off a VIEW index call these instead of the source model.
     QString filePath(const QModelIndex &proxyIdx) const;
     bool isDir(const QModelIndex &proxyIdx) const;
+    int directoryChildCount(const QModelIndex &proxyParent) const;
 
     // Mapping + structure overrides (O(1) hot path).
     QModelIndex mapToSource(const QModelIndex &proxyIndex) const override;

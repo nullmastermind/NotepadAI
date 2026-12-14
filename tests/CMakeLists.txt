@@ -1962,6 +1962,26 @@ target_sources(test_folder_workspace_proxy PRIVATE
 )
 add_test(NAME FolderWorkspaceProxy COMMAND test_folder_workspace_proxy)
 
+# --- FolderWorkspacePerf: expand-time UI-stall harness for large directories ---
+qt_add_executable(test_folder_workspace_perf test_folder_workspace_perf.cpp)
+target_include_directories(test_folder_workspace_perf PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/git
+)
+target_link_libraries(test_folder_workspace_perf PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
+target_sources(test_folder_workspace_perf PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/docks/FolderAsWorkspaceProxyModel.cpp
+    ${CMAKE_SOURCE_DIR}/src/docks/FolderAsWorkspaceProxyModel.h
+    ${CMAKE_SOURCE_DIR}/src/docks/FolderAsWorkspaceFsModel.cpp
+    ${CMAKE_SOURCE_DIR}/src/docks/FolderAsWorkspaceFsModel.h
+    ${CMAKE_SOURCE_DIR}/src/git/GitDiffPalette.cpp
+    ${CMAKE_SOURCE_DIR}/src/git/GitDiffPalette.h
+    ${CMAKE_SOURCE_DIR}/src/git/PathStatusIndex.cpp
+    ${CMAKE_SOURCE_DIR}/src/git/PathStatusIndex.h
+    ${CMAKE_SOURCE_DIR}/src/git/GitStatusEntry.h
+)
+add_test(NAME FolderWorkspacePerf COMMAND test_folder_workspace_perf)
+
 # --- RecursiveTreeWatcherLogic: pure decision logic for the selective-watch
 #     working-tree watcher. isUnderIgnored() (per-event ignore filter incl.
 #     exact-file ignore + separator guard) and deriveWatchedTopLevelDirs()

@@ -131,6 +131,15 @@ bool FolderAsWorkspaceProxyModel::isDir(const QModelIndex &proxyIdx) const
     return m_fs->isDir(mapToSource(proxyIdx));
 }
 
+int FolderAsWorkspaceProxyModel::directoryChildCount(const QModelIndex &proxyParent) const
+{
+    if (!m_fs)
+        return -1;
+    if (!proxyParent.isValid())
+        return m_root.isValid() ? 1 : 0;
+    return m_fs->directoryChildCount(mapToSource(proxyParent));
+}
+
 // ---------------------------------------------------------------------------
 // R lifecycle — single reset-bracketed chokepoint.
 // ---------------------------------------------------------------------------

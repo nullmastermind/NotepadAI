@@ -65,6 +65,11 @@ public:
     std::optional<GitStatusEntry::Change> fileChange(const QString &path) const;
     std::optional<GitStatusEntry::Change> folderChange(const QString &path) const;
 
+    // Fast O(1) lookups when caller already holds a QDir::cleanPath()-normalized
+    // path — avoids re-running QDir::cleanPath() on hot paint paths.
+    std::optional<GitStatusEntry::Change> fileChangeClean(const QString &cleanPath) const;
+    std::optional<GitStatusEntry::Change> folderChangeClean(const QString &cleanPath) const;
+
     // Set-symmetric-difference between this index and `previous`, returning
     // every (cleanPath) whose value (file lookup OR folder lookup) differs
     // or is present in only one. Used to drive selective dataChanged

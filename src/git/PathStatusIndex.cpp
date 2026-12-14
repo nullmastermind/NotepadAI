@@ -124,23 +124,35 @@ void PathStatusIndex::rebuild(const GitStatusEntries &entries,
 }
 
 std::optional<GitStatusEntry::Change>
+PathStatusIndex::fileChangeClean(const QString &cleanPath) const
+{
+    if (m_files.isEmpty()) return std::nullopt;
+    auto it = m_files.constFind(cleanPath);
+    if (it == m_files.constEnd()) return std::nullopt;
+    return *it;
+}
+
+std::optional<GitStatusEntry::Change>
+PathStatusIndex::folderChangeClean(const QString &cleanPath) const
+{
+    if (m_folders.isEmpty()) return std::nullopt;
+    auto it = m_folders.constFind(cleanPath);
+    if (it == m_folders.constEnd()) return std::nullopt;
+    return *it;
+}
+
+std::optional<GitStatusEntry::Change>
 PathStatusIndex::fileChange(const QString &path) const
 {
     if (m_files.isEmpty()) return std::nullopt;
-    const QString clean = QDir::cleanPath(path);
-    auto it = m_files.constFind(clean);
-    if (it == m_files.constEnd()) return std::nullopt;
-    return *it;
+    return fileChangeClean(QDir::cleanPath(path));
 }
 
 std::optional<GitStatusEntry::Change>
 PathStatusIndex::folderChange(const QString &path) const
 {
     if (m_folders.isEmpty()) return std::nullopt;
-    const QString clean = QDir::cleanPath(path);
-    auto it = m_folders.constFind(clean);
-    if (it == m_folders.constEnd()) return std::nullopt;
-    return *it;
+    return folderChangeClean(QDir::cleanPath(path));
 }
 
 QSet<QString> PathStatusIndex::deltaPaths(const PathStatusIndex &previous) const

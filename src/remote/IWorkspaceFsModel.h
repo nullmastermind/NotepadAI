@@ -67,6 +67,16 @@ public:
     // True iff the index denotes a directory.
     virtual bool isDir(const QModelIndex &index) const = 0;
 
+    // Number of leading child rows under `parent` that are directories, when the
+    // model guarantees directories precede files in contiguous order [0, count).
+    // Returns -1 when the model does not track or guarantee a contiguous prefix,
+    // in which case callers fall back to scanning all rowCount(parent) rows.
+    virtual int directoryChildCount(const QModelIndex &parent) const
+    {
+        Q_UNUSED(parent);
+        return -1;
+    }
+
     // Re-root the model at `path`. The model fills children asynchronously and
     // emits directoryLoaded(path) as each directory's contents arrive (the local
     // model via its gatherer thread; the remote model via the SFTP worker).

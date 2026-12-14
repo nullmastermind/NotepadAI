@@ -38,7 +38,6 @@
 #include "../widgets/TransferProgressBar.h"
 #include "../dialogs/TransferLogDialog.h"
 #include "FolderZipTransfer.h"
-#include "WatchedPathDelete.h"
 #include "ui_FolderAsWorkspaceDock.h"
 
 #include <QApplication>
@@ -124,6 +123,7 @@ FolderAsWorkspaceDock::FolderAsWorkspaceDock(QWidget *parent) :
     fsModel = model;
     proxy->setSourceModel(model);
     ui->treeView->setModel(proxy);
+    ui->treeView->setUniformRowHeights(true);
     ui->treeView->header()->hideSection(1);
     ui->treeView->header()->hideSection(2);
     ui->treeView->header()->hideSection(3);
@@ -203,6 +203,7 @@ FolderAsWorkspaceDock::FolderAsWorkspaceDock(const QString &initialPath, QWidget
     fsModel = model;
     proxy->setSourceModel(model);
     ui->treeView->setModel(proxy);
+    ui->treeView->setUniformRowHeights(true);
     ui->treeView->header()->hideSection(1);
     ui->treeView->header()->hideSection(2);
     ui->treeView->header()->hideSection(3);
@@ -595,7 +596,10 @@ void FolderAsWorkspaceDock::setupZipTransfer()
 
 bool FolderAsWorkspaceDock::removeLocalPath(const QString &path, bool isDir)
 {
-    return WatchedPathDelete::remove(model, path, isDir);
+    if (model) {
+        return model->removePath(path, isDir);
+    }
+    return isDir ? QDir(path).removeRecursively() : QFile::remove(path);
 }
 
 QStringList FolderAsWorkspaceDock::selectedPaths() const{
@@ -859,7 +863,9 @@ QStringList FolderAsWorkspaceDock::collectExpandedDirs() const
         dirs << QDir::cleanPath(proxy->filePath(pr));
         QList<QModelIndex> stack;
         stack.reserve(64);
-        for (int r = 0, n = proxy->rowCount(pr); r < n; ++r) {
+        const int prDc = proxy->directoryChildCount(pr);
+        const int prLimit = (prDc >= 0) ? prDc : proxy->rowCount(pr);
+        for (int r = 0; r < prLimit; ++r) {
             stack.append(proxy->index(r, 0, pr));
         }
         while (!stack.isEmpty()) {
@@ -867,7 +873,9 @@ QStringList FolderAsWorkspaceDock::collectExpandedDirs() const
             if (!idx.isValid() || !proxy->isDir(idx)) continue;
             if (!ui->treeView->isExpanded(idx)) continue; // skip → non-recursive
             dirs << QDir::cleanPath(proxy->filePath(idx));
-            for (int r = 0, n = proxy->rowCount(idx); r < n; ++r) {
+            const int dc = proxy->directoryChildCount(idx);
+            const int limit = (dc >= 0) ? dc : proxy->rowCount(idx);
+            for (int r = 0; r < limit; ++r) {
                 stack.append(proxy->index(r, 0, idx));
             }
         }
@@ -1747,8 +1755,10 @@ WorkspaceStateSnapshot FolderAsWorkspaceDock::captureState() const
         }
         QList<QModelIndex> stack;
         stack.reserve(64);
-        // Seed with PR's direct children (PR itself handled just above).
-        for (int r = 0, n = proxy->rowCount(pr); r < n; ++r) {
+        // Seed with PR's direct directory children (O(subdirs), never O(files)).
+        const int prDc = proxy->directoryChildCount(pr);
+        const int prLimit = (prDc >= 0) ? prDc : proxy->rowCount(pr);
+        for (int r = 0; r < prLimit; ++r) {
             stack.append(proxy->index(r, 0, pr));
         }
         while (!stack.isEmpty()) {
@@ -1756,8 +1766,9 @@ WorkspaceStateSnapshot FolderAsWorkspaceDock::captureState() const
             if (!idx.isValid() || !proxy->isDir(idx)) continue;
             if (!ui->treeView->isExpanded(idx)) continue;
             s.expandedFolders << QDir::cleanPath(proxy->filePath(idx));
-            const int n = proxy->rowCount(idx);
-            for (int r = 0; r < n; ++r) {
+            const int dc = proxy->directoryChildCount(idx);
+            const int limit = (dc >= 0) ? dc : proxy->rowCount(idx);
+            for (int r = 0; r < limit; ++r) {
                 stack.append(proxy->index(r, 0, idx));
             }
         }
@@ -1865,19 +1876,25 @@ void FolderAsWorkspaceDock::onDirectoryLoaded(const QString &loadedPath)
 
 void FolderAsWorkspaceDock::onTreeExpanded(const QModelIndex &index)
 {
+    const QString p = QDir::cleanPath(proxy->filePath(index));
+    if (model) {
+        model->watchAndRefreshDirectory(p);
+    }
     if (m_programmaticToggle) return;
     // User manually expanded — drop any prior veto on this path so future
     // restore passes don't fight the user, then notify host to flush state.
     // `index` is a proxy index — read the path through the proxy helper.
-    const QString p = QDir::cleanPath(proxy->filePath(index));
     m_userVetoed.remove(p);
     emit stateDirty();
 }
 
 void FolderAsWorkspaceDock::onTreeCollapsed(const QModelIndex &index)
 {
-    if (m_programmaticToggle) return;
     const QString p = QDir::cleanPath(proxy->filePath(index));
+    if (model) {
+        model->unwatchDirectory(p);
+    }
+    if (m_programmaticToggle) return;
     m_userVetoed.insert(p);
     // Drop any still-pending expansion entries under this path so they don't
     // re-expand a moment later when their parent finishes loading.
