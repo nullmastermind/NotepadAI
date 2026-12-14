@@ -149,8 +149,8 @@ public:
     void setDefinitionForTest(const AcpAgentDefinition &agent) { m_agent = agent; }
 
     // The last promptEnded was the agent's own end of a model cycle (a cycle
-    // result), not the 250 ms quiet-period guess a wake-up turn otherwise
-    // ends on. Valid until the next promptStarted.
+    // result), not the quiet-period guess a wake-up turn otherwise ends on.
+    // Valid until the next promptStarted.
     bool turnEndConfirmed() const { return m_turnEndConfirmed; }
 
     // Live background (async) tasks the agent reported via AIR `async_task_*`.
@@ -197,6 +197,7 @@ public:
     // A permission request the user has not answered yet.
     bool hasPendingPermissions() const { return !m_pendingPermissions.isEmpty(); }
     void setBackgroundWakeGraceMsForTest(int ms) { m_bgWakeGraceMs = ms; }
+    void setWakeIdleEndDelayMsForTest(int ms) { m_wakeIdleEndDelayMs = ms; }
     // Catch-up (AcpCatchUp): polling session/list for a turn no stream showed.
     bool catchUpArmed() const { return m_catchUp.armed; }
     void setCatchUpTimingForTest(int pollMs, int settleMs)
@@ -236,7 +237,7 @@ signals:
 
     // Inbound notification fan-out (typed Qt signals).
     void messageChunk(const QString &chunk, const QString &messageId);
-    void thoughtChunk(const QString &chunk);
+    void thoughtChunk(const QString &chunk, const QString &messageId);
     void toolCallReceived(const AcpProtocol::AcpToolCall &call);
     void toolCallUpdated(const AcpProtocol::AcpToolCallUpdate &update);
     void planReceived(const QList<AcpProtocol::AcpPlanEntry> &plan);
@@ -358,7 +359,7 @@ private:
     void notePromptOpened();
     void notePromptClosed();
     void noteStreamingActivity();
-    void schedulePromptIdleEnd();
+    void schedulePromptIdleEnd(int delayMs = -1);
     // A model cycle reached its SDK result (usage_update with `cost`): ends a
     // wake-up turn now instead of on the quiet-period guess.
     void noteModelCycleResult();
@@ -523,8 +524,15 @@ private:
     QList<PendingPrompt> m_pendingPrompts;
     bool m_promptInFlight = false;
     int m_openPrompts = 0;
+    bool m_turnHadOpenPrompt = false;
     bool m_promptProducedOutput = false;
     bool m_turnEndConfirmed = false;
+    // Observed pauses between thinking deltas in a wake-up turn (no open
+    // session/prompt): p50 ~2.0 s, p95 ~2.9 s. Confirmed cycle ends arrive
+    // immediately via noteModelCycleResult(); this fallback only closes
+    // unconfirmed wake-up turns without splitting normal streaming pauses.
+    static constexpr int kWakePromptIdleEndDelayMs = 3000;
+    int m_wakeIdleEndDelayMs = kWakePromptIdleEndDelayMs;
     QTimer *m_promptIdleEndTimer = nullptr;
     QTimer *m_sessionBusyRetryTimer = nullptr;
     PendingPrompt m_busyRetryPrompt;

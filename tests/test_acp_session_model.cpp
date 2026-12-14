@@ -41,6 +41,8 @@ private slots:
     void messageIdChange_startsNewBubble();
     void promptEndedClosesStreaming();
     void sameMessageIdAfterIdleTurnEndKeepsBubble();
+    void thoughtMessageIdChange_startsNewBubble();
+    void sameThoughtMessageIdAfterIdleTurnEndKeepsBubble();
     void blankOpeningChunkDoesNotCreateBubble();
     void thoughtStreamAutoClosesOnAssistantChunk();
     void toolCallMerge();
@@ -223,6 +225,58 @@ void TestAcpSessionModel::sameMessageIdAfterIdleTurnEndKeepsBubble()
     model.appendUserMessage(QStringLiteral("hi"), {}, false);
     model.onPromptStarted();
     model.onMessageChunk(QStringLiteral("late"), QStringLiteral("msg_b"));
+    QCOMPARE(model.messages().size(), 4);
+}
+
+void TestAcpSessionModel::thoughtMessageIdChange_startsNewBubble()
+{
+    QTemporaryDir tmp;
+    AcpSessionModel model(QStringLiteral("s1"), QStringLiteral("proj"), tmp.path());
+
+    model.onThoughtChunk(QStringLiteral("first thought"), QStringLiteral("msg_a"));
+    model.onThoughtChunk(QStringLiteral("second thought"), QStringLiteral("msg_b"));
+
+    QCOMPARE(model.messages().size(), 2);
+    QCOMPARE(model.messages().at(0).role, QStringLiteral("thought"));
+    QCOMPARE(model.messages().at(0).content.first().text, QStringLiteral("first thought"));
+    QCOMPARE(model.messages().at(1).role, QStringLiteral("thought"));
+    QCOMPARE(model.messages().at(1).content.first().text, QStringLiteral("second thought"));
+}
+
+void TestAcpSessionModel::sameThoughtMessageIdAfterIdleTurnEndKeepsBubble()
+{
+    QTemporaryDir tmp;
+    AcpSessionModel model(QStringLiteral("s1"), QStringLiteral("proj"), tmp.path());
+
+    // Wake-up turn: idle turn-end fired twice between paragraphs of one thinking block.
+    model.onPromptStarted();
+    model.onThoughtChunk(QStringLiteral("Compilation logs highlight a mismatch."), QStringLiteral("msg_t1"));
+    model.onPromptEnded();
+    model.onPromptStarted();
+    model.onThoughtChunk(QStringLiteral("\n\nParticle update job signature differs."), QStringLiteral("msg_t1"));
+    model.onPromptEnded();
+    model.onPromptStarted();
+    model.onThoughtChunk(QStringLiteral("\n\nChecking the caller next."), QStringLiteral("msg_t1"));
+    model.onPromptEnded();
+
+    QCOMPARE(model.messages().size(), 1);
+    QCOMPARE(model.messages().at(0).role, QStringLiteral("thought"));
+    QCOMPARE(model.messages().at(0).content.first().text,
+             QStringLiteral("Compilation logs highlight a mismatch.\n\n"
+                            "Particle update job signature differs.\n\n"
+                            "Checking the caller next."));
+
+    // A different messageId opens a new thought card.
+    model.onPromptStarted();
+    model.onThoughtChunk(QStringLiteral("next block"), QStringLiteral("msg_t2"));
+    QCOMPARE(model.messages().size(), 2);
+
+    // Assistant text sharing the same API messageId lands after the thought
+    // and blocks resuming it.
+    model.onMessageChunk(QStringLiteral("reply"), QStringLiteral("msg_t2"));
+    model.onPromptEnded();
+    model.onPromptStarted();
+    model.onThoughtChunk(QStringLiteral("late"), QStringLiteral("msg_t2"));
     QCOMPARE(model.messages().size(), 4);
 }
 

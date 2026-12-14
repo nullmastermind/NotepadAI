@@ -110,9 +110,9 @@ constexpr int kAtBottomEpsilonPx = 8;
 constexpr int kFormScrollMarginPx = 8;
 constexpr int kFormScrollSettleMs = 60;
 constexpr int kMaxSkillCompletions = 256;
-// A wake-up turn (background task result, no session/prompt) is ended by the
-// connection's 250 ms idle guess, so it "ends" after every tool call while the
-// model thinks. Folding waits this long for it to go on before hiding cards.
+// A wake-up turn (background task result, no session/prompt) can still be ended
+// by the connection's idle guess if the model pauses longer than its wake delay.
+// Folding waits this long for it to go on before hiding cards.
 constexpr int kWakeTurnFoldDelayMs = 3000;
 // Agent default for the Prewalk model (AcpAgentRegistry preference key).
 constexpr QLatin1String kPrewalkPrefKey("prewalk");
@@ -1912,6 +1912,12 @@ void AcpSessionView::ensureLiveTurnRow()
     if (m_liveRow) {
         if (m_liveTurnBegin == begin) {
             m_wakeFoldTimer->stop(); // the wake-up turn went on: keep it live
+            if (m_foldHeldByWork) {
+                // The prompted turn ended while background work ran; processing
+                // resumed on the same turn, so this is now a wake-up turn.
+                m_foldHeldByWork = false;
+                m_liveRowReopened = true;
+            }
             if (m_foldHeldByForm) {
                 // Frozen while a form waited: the turn goes on, so it ticks again.
                 m_foldHeldByForm = false;
@@ -2380,11 +2386,33 @@ void AcpSessionView::onThoughtAppended(int idx)
     }
 }
 
+void AcpSessionView::setWakeTurnFoldDelayMsForTest(int ms)
+{
+    if (m_wakeFoldTimer)
+        m_wakeFoldTimer->setInterval(ms);
+}
+
 void AcpSessionView::onThoughtChunkAppended(int idx, const QString &chunk)
 {
+    if (!m_model) return;
     auto *w = m_messageWidgets.value(idx, nullptr);
+    const bool built = !w;
     if (!w) {
-        if (m_truncatedMessageIndices.contains(idx)) return;
+        if (m_truncatedMessageIndices.contains(idx)) {
+            // A long pause during a wake-up thought may have folded the turn
+            // before the same messageId resumed; unfold the tail entry if it
+            // belongs to the reopened live turn so it streams visibly again.
+            const auto &timeline = m_model->timeline();
+            const int last = timeline.size() - 1;
+            const bool foldedTail = m_liveRow != nullptr && m_liveTurnBegin >= 0
+                && last >= m_liveTurnBegin && last < m_foldedMask.size()
+                && m_foldedMask.at(last) != 0
+                && timeline.at(last).kind == AcpTimelineEntry::Kind::Message
+                && timeline.at(last).messageIndex == idx;
+            if (!foldedTail)
+                return;
+            setEntryFolded(last, false);
+        }
         appendMessageWidget(idx);
         w = m_messageWidgets.value(idx, nullptr);
         if (w && w->role() == QLatin1String("thought")) {
@@ -2392,7 +2420,13 @@ void AcpSessionView::onThoughtChunkAppended(int idx, const QString &chunk)
         }
     }
     if (w) {
-        w->appendChunk(chunk);
+        if (!built) {
+            w->appendChunk(chunk);
+            if (w->role() == QLatin1String("thought") && w->isStreamingDone()) {
+                w->resumeStreaming();
+                m_activeThought = w;
+            }
+        }
         scrollToBottomDeferred();
     }
 }

@@ -43,6 +43,7 @@ private slots:
     void thought_follows_bottom_until_reader_scrolls_up();
     void thought_reopened_after_streaming_starts_at_top();
     void thought_closed_renders_nothing_until_opened();
+    void thought_resumeStreaming_reopensSettledCard_respectsManualCollapse();
     void system_goalAchieved_heightIncludesBadge();
     void system_goalAchieved_keepsBottomMargin();
 };
@@ -503,6 +504,35 @@ void TestAcpMessageWidgetStreaming::thought_closed_renders_nothing_until_opened(
     auto *rb = restored.findChild<QTextBrowser *>();
     QVERIFY(rb);
     QVERIFY(rb->document()->isEmpty());
+}
+
+void TestAcpMessageWidgetStreaming::thought_resumeStreaming_reopensSettledCard_respectsManualCollapse()
+{
+    AcpMessageWidget w(QStringLiteral("thought"));
+    w.resize(420, 40);
+    w.appendChunk(QStringLiteral("first paragraph"));
+    fireRerender(w);
+    w.markStreamingDone();
+    QVERIFY(w.isCollapsed());
+    QVERIFY(w.isStreamingDone());
+
+    w.appendChunk(QStringLiteral("\n\nsecond paragraph"));
+    w.resumeStreaming();
+    QVERIFY(!w.isCollapsed());
+    QVERIFY(!w.isStreamingDone());
+    auto *b = w.findChild<QTextBrowser *>();
+    QVERIFY(b);
+    QCOMPARE(b->toPlainText(), QStringLiteral("first paragraph\n\nsecond paragraph"));
+
+    // User manually collapses while still streaming: resumeStreaming must not override.
+    auto *header = w.findChild<QToolButton *>();
+    QVERIFY(header);
+    header->setChecked(false);
+    QVERIFY(w.isCollapsed());
+    QVERIFY(!w.isStreamingDone());
+    w.appendChunk(QStringLiteral("\n\nthird paragraph"));
+    w.resumeStreaming();
+    QVERIFY(w.isCollapsed());
 }
 
 void TestAcpMessageWidgetStreaming::system_goalAchieved_heightIncludesBadge()

@@ -185,6 +185,7 @@ private slots:
     void promptEnded_cancelEndsWakeTurnWithOpenToolCall();
     void promptEnded_cycleResultEndsWakeTurnConfirmed();
     void promptEnded_cycleResultLeavesPromptTurnAndOpenWork();
+    void promptEnded_wakeTurnThoughtPauseDoesNotSplitTurn();
     void asyncTasks_trackLiveCountFromWire();
     void initialize_declaresAsyncTasksCapability();
     void backgroundIdle_firesAfterWakeGraceWhenNoWakeTurn();
@@ -2168,6 +2169,7 @@ void TestGoalAgent::promptEnded_wakeTurnWithOpenToolCallStaysOpen()
     conn.attachChannelForTest(channel);
     channel->start();
     conn.setSessionIdForTest(QStringLiteral("s1"));
+    conn.setWakeIdleEndDelayMsForTest(250);
 
     int started = 0;
     int ended = 0;
@@ -2187,6 +2189,7 @@ void TestGoalAgent::promptEnded_wakeTurnEndsWhenToolCallCompletes()
     conn.attachChannelForTest(channel);
     channel->start();
     conn.setSessionIdForTest(QStringLiteral("s1"));
+    conn.setWakeIdleEndDelayMsForTest(250);
 
     int ended = 0;
     connect(&conn, &AcpConnection::promptEnded, &conn, [&]() { ++ended; });
@@ -2227,6 +2230,7 @@ void TestGoalAgent::promptEnded_cycleResultEndsWakeTurnConfirmed()
     conn.attachChannelForTest(channel);
     channel->start();
     conn.setSessionIdForTest(QStringLiteral("s1"));
+    conn.setWakeIdleEndDelayMsForTest(250);
 
     int ended = 0;
     connect(&conn, &AcpConnection::promptEnded, &conn, [&]() {
@@ -2260,6 +2264,7 @@ void TestGoalAgent::promptEnded_cycleResultLeavesPromptTurnAndOpenWork()
     conn.attachChannelForTest(channel);
     channel->start();
     conn.setSessionIdForTest(QStringLiteral("s1"));
+    conn.setWakeIdleEndDelayMsForTest(250);
 
     int ended = 0;
     connect(&conn, &AcpConnection::promptEnded, &conn, [&]() { ++ended; });
@@ -2277,6 +2282,46 @@ void TestGoalAgent::promptEnded_cycleResultLeavesPromptTurnAndOpenWork()
     QCOMPARE(ended, 1);
     channel->pushStdout(toolCallStatusFrame(QStringLiteral("t1"), QStringLiteral("completed")));
     QTRY_COMPARE(ended, 2);
+}
+
+// A wake-up turn's default idle delay must ride out normal thinking pauses
+// (> 250 ms) without ending the turn, forward messageId on thoughtChunk, and
+// still close immediately when the model cycle result arrives.
+void TestGoalAgent::promptEnded_wakeTurnThoughtPauseDoesNotSplitTurn()
+{
+    AcpConnection conn;
+    auto *channel = new RecordingChannel(&conn);
+    conn.attachChannelForTest(channel);
+    channel->start();
+    conn.setSessionIdForTest(QStringLiteral("s1"));
+
+    int ended = 0;
+    QList<QPair<QString, QString>> thoughts;
+    connect(&conn, &AcpConnection::promptEnded, &conn, [&]() { ++ended; });
+    connect(&conn, &AcpConnection::thoughtChunk, &conn,
+            [&](const QString &chunk, const QString &messageId) {
+                thoughts.append({chunk, messageId});
+            });
+
+    auto thoughtFrame = [](const QString &text, const QString &messageId) {
+        return sessionUpdateFrame(QStringLiteral("agent_thought_chunk"), QJsonObject{
+            {QStringLiteral("content"), QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                                                    {QStringLiteral("text"), text}}},
+            {QStringLiteral("messageId"), messageId}});
+    };
+
+    channel->pushStdout(thoughtFrame(QStringLiteral("para 1"), QStringLiteral("msg_t1")));
+    QTest::qWait(400); // > 250 ms post-RPC drain, < default wake idle delay
+    QCOMPARE(ended, 0);
+    channel->pushStdout(thoughtFrame(QStringLiteral("\n\npara 2"), QStringLiteral("msg_t1")));
+    QCOMPARE(ended, 0);
+    QCOMPARE(thoughts.size(), 2);
+    QCOMPARE(thoughts.at(0), qMakePair(QStringLiteral("para 1"), QStringLiteral("msg_t1")));
+    QCOMPARE(thoughts.at(1), qMakePair(QStringLiteral("\n\npara 2"), QStringLiteral("msg_t1")));
+
+    channel->pushStdout(cycleResultFrame());
+    QCOMPARE(ended, 1);
+    QVERIFY(conn.turnEndConfirmed());
 }
 
 // The agent's own session/prompt result is authoritative: a tool call it
@@ -2667,6 +2712,7 @@ void TestGoalAgent::streamingChunk_whileIdle_startsTurn()
     conn.attachChannelForTest(channel);
     channel->start();
     conn.setSessionIdForTest(QStringLiteral("s1"));
+    conn.setWakeIdleEndDelayMsForTest(250);
 
     int started = 0;
     int ended = 0;

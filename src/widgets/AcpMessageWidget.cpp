@@ -900,6 +900,23 @@ void AcpMessageWidget::markStreamingDone()
     applyCollapsed(true);
 }
 
+void AcpMessageWidget::resumeStreaming()
+{
+    if (m_role != QLatin1String("thought") || !m_streamingDone) return;
+    m_streamingDone = false;
+    m_thoughtFollow = true;
+    const bool wasCollapsed = m_collapsed;
+    if (m_thoughtHeader) {
+        m_thoughtHeader->setChecked(true);
+    }
+    if (m_collapsed) {
+        applyCollapsed(false);
+    }
+    if (wasCollapsed) {
+        flushRerender(); // applyCollapsed(false) already rendered m_text
+    }
+}
+
 void AcpMessageWidget::applyCollapsed(bool collapsed)
 {
     m_collapsed = collapsed;

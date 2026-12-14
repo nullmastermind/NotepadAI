@@ -843,6 +843,28 @@ void AcpSessionModel::onMessageChunk(const QString &text)
     schedulePersistIfNeeded();
 }
 
+void AcpSessionModel::onThoughtChunk(const QString &text, const QString &messageId)
+{
+    if (m_streamingThoughtMessageIndex < 0 && !messageId.isEmpty()
+        && messageId == m_resumableThoughtMessageId) {
+        // Only when nothing landed after the thought (user message, tool call, assistant text).
+        const int idx = m_resumableThoughtMessageIndex;
+        if (idx >= 0 && idx == m_messages.size() - 1 && !m_timeline.isEmpty()
+            && m_timeline.last().kind == AcpTimelineEntry::Kind::Message
+            && m_timeline.last().messageIndex == idx) {
+            m_streamingThoughtMessageIndex = idx;
+            m_streamingThoughtMessageId = messageId;
+        }
+    }
+    m_resumableThoughtMessageId.clear();
+    m_resumableThoughtMessageIndex = -1;
+    if (!messageId.isEmpty() && messageId != m_streamingThoughtMessageId)
+        m_streamingThoughtMessageIndex = -1;
+    if (!messageId.isEmpty())
+        m_streamingThoughtMessageId = messageId;
+    onThoughtChunk(text);
+}
+
 void AcpSessionModel::onThoughtChunk(const QString &text)
 {
     if (m_streamingThoughtMessageIndex < 0) {
@@ -1263,7 +1285,11 @@ void AcpSessionModel::onPromptEnded()
     m_resumableAssistantMessageId = m_streamingAssistantMessageIndex >= 0
         ? m_streamingAssistantMessageId : QString();
     m_resumableAssistantMessageIndex = m_streamingAssistantMessageIndex;
+    m_resumableThoughtMessageId = m_streamingThoughtMessageIndex >= 0
+        ? m_streamingThoughtMessageId : QString();
+    m_resumableThoughtMessageIndex = m_streamingThoughtMessageIndex;
     m_streamingAssistantMessageId.clear();
+    m_streamingThoughtMessageId.clear();
     const int turnGroup = m_currentGroupId;
     m_streamingAssistantMessageIndex = -1;
     m_streamingThoughtMessageIndex = -1;
@@ -1461,10 +1487,12 @@ void AcpSessionModel::upsertGoalJudgeToolCall(const AcpToolCall &tc)
     const int assistantIdx = m_streamingAssistantMessageIndex;
     const int thoughtIdx = m_streamingThoughtMessageIndex;
     const QString assistantId = m_streamingAssistantMessageId;
+    const QString thoughtId = m_streamingThoughtMessageId;
     onToolCallReceived(copy);
     m_streamingAssistantMessageIndex = assistantIdx;
     m_streamingThoughtMessageIndex = thoughtIdx;
     m_streamingAssistantMessageId = assistantId;
+    m_streamingThoughtMessageId = thoughtId;
 }
 
 void AcpSessionModel::applyGoalJudgeToolCallUpdate(const AcpToolCallUpdate &update)
@@ -1479,10 +1507,12 @@ void AcpSessionModel::applyGoalJudgeToolCallUpdate(const AcpToolCallUpdate &upda
     const int assistantIdx = m_streamingAssistantMessageIndex;
     const int thoughtIdx = m_streamingThoughtMessageIndex;
     const QString assistantId = m_streamingAssistantMessageId;
+    const QString thoughtId = m_streamingThoughtMessageId;
     onToolCallUpdated(u);
     m_streamingAssistantMessageIndex = assistantIdx;
     m_streamingThoughtMessageIndex = thoughtIdx;
     m_streamingAssistantMessageId = assistantId;
+    m_streamingThoughtMessageId = thoughtId;
 }
 
 void AcpSessionModel::replaceGoalJudgeText(const QString &fullText)

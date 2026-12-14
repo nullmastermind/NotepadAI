@@ -152,6 +152,7 @@ public:
     // every composer send, and by the dock when Send with Goal sends one.
     void noteUserSend();
     bool isDraft() const { return m_draft; }
+    void setWakeTurnFoldDelayMsForTest(int ms);
 
     // --- Control API (docs/adr/0007): what the composer's controls do -------
     // Types `text` into the composer and presses Send (queued behind a running

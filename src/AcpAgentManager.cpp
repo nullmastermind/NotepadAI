@@ -642,7 +642,7 @@ void AcpAgentManager::wireConnectionToModel(AcpConnection *conn, AcpSessionModel
     connect(conn, &AcpConnection::messageChunk,
             model, qOverload<const QString &, const QString &>(&AcpSessionModel::onMessageChunk));
     connect(conn, &AcpConnection::thoughtChunk,
-            model, &AcpSessionModel::onThoughtChunk);
+            model, qOverload<const QString &, const QString &>(&AcpSessionModel::onThoughtChunk));
     connect(conn, &AcpConnection::toolCallReceived,
             model, &AcpSessionModel::onToolCallReceived);
     connect(conn, &AcpConnection::toolCallUpdated,

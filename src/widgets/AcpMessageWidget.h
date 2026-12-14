@@ -64,6 +64,11 @@ public:
     // Mark a streaming thought as finished. Collapses the frame for the
     // "thought" role; no-op for other roles.
     void markStreamingDone();
+    // Reopen a thought that markStreamingDone() settled after a false idle-end
+    // when more chunks of the same block arrive. No-op if not settled (e.g.
+    // user manually collapsed it while streaming).
+    void resumeStreaming();
+    bool isStreamingDone() const { return m_streamingDone; }
 
     void setFromGoalAgent(bool goal);
     // King-gold frame without the Goal badge — live judge streaming.

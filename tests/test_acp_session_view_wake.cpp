@@ -144,7 +144,8 @@ void wire(AcpConnection *conn, AcpSessionModel *model)
 {
     QObject::connect(conn, &AcpConnection::messageChunk, model,
                      qOverload<const QString &, const QString &>(&AcpSessionModel::onMessageChunk));
-    QObject::connect(conn, &AcpConnection::thoughtChunk, model, &AcpSessionModel::onThoughtChunk);
+    QObject::connect(conn, &AcpConnection::thoughtChunk, model,
+                     qOverload<const QString &, const QString &>(&AcpSessionModel::onThoughtChunk));
     QObject::connect(conn, &AcpConnection::toolCallReceived, model, &AcpSessionModel::onToolCallReceived);
     QObject::connect(conn, &AcpConnection::toolCallUpdated, model, &AcpSessionModel::onToolCallUpdated);
     QObject::connect(conn, &AcpConnection::promptStarted, model, &AcpSessionModel::onPromptStarted);
@@ -178,11 +179,13 @@ QStringList transcript(AcpSessionView &view)
     return out;
 }
 
-QByteArray thoughtText(const QString &text)
+QByteArray thoughtText(const QString &text, const QString &messageId = {})
 {
-    return update(QStringLiteral("agent_thought_chunk"),
-                  {{QStringLiteral("content"), QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
-                                                           {QStringLiteral("text"), text}}}});
+    QJsonObject extra{{QStringLiteral("content"), QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                                                              {QStringLiteral("text"), text}}}};
+    if (!messageId.isEmpty())
+        extra.insert(QStringLiteral("messageId"), messageId);
+    return update(QStringLiteral("agent_thought_chunk"), extra);
 }
 
 // Thought bubbles in transcript order.
@@ -308,6 +311,9 @@ private slots:
     void restart_startsANewDraft();
     void afterUserSend_selectorTooltipsSaySessionOnly();
     void thought_collapsesWhenTheNextEventArrives();
+    void wakeUpThought_pausedMidStream_staysOneCard();
+    void wakeUpThought_afterIdleEnd_sameMessageIdResumesAndReopensCard();
+    void wakeUpThought_afterFold_sameMessageIdUnfoldsAndMerges();
 
 private:
     QTemporaryDir m_settingsDir;
@@ -1048,6 +1054,139 @@ void TestAcpSessionViewWake::thought_collapsesWhenTheNextEventArrives()
     header->click();
     QVERIFY(!first->isCollapsed());
     QCOMPARE(body->toPlainText(), QStringLiteral("Planning the first step.\nRead the server."));
+}
+
+// In a wake-up turn (no open session/prompt), thinking deltas of one block can
+// arrive > 250 ms apart. They must stay in one thought card, stay expanded
+// while streaming, and collapse only once the next event arrives.
+void TestAcpSessionViewWake::wakeUpThought_pausedMidStream_staysOneCard()
+{
+    Session s;
+    const int id = s.prompt(QStringLiteral("run the build"));
+    s.channel->pushStdout(toolStart(QStringLiteral("Bash"), QStringLiteral("toolu_bg")));
+    s.channel->pushStdout(update(QStringLiteral("async_task_spawned"),
+                                 {{QStringLiteral("asyncTaskId"), QStringLiteral("bg1")},
+                                  {QStringLiteral("name"), QStringLiteral("build")},
+                                  {QStringLiteral("canStop"), true},
+                                  {QStringLiteral("toolCallId"), QStringLiteral("toolu_bg")}}));
+    s.channel->pushStdout(toolDone(QStringLiteral("toolu_bg"), QStringLiteral("running")));
+    s.channel->pushStdout(agentText(QStringLiteral("Đang chạy: build"), QStringLiteral("msg_0")));
+    s.endPrompt(id);
+    QTest::qWait(400);
+
+    // Background work finishes and the agent wakes up on its own (m_openPrompts == 0).
+    s.channel->pushStdout(update(QStringLiteral("async_task_state_update"),
+                                 {{QStringLiteral("asyncTaskId"), QStringLiteral("bg1")},
+                                  {QStringLiteral("state"), QStringLiteral("completed")}}));
+    s.channel->pushStdout(thoughtText(QStringLiteral("Compilation logs highlight a mismatch."),
+                                      QStringLiteral("msg_think_1")));
+    QTest::qWait(400); // > kPromptIdleEndDelayMs (250 ms)
+    QVERIFY(s.model->isProcessing());
+    QCOMPARE(thoughts(*s.view).size(), 1);
+    QVERIFY(!thoughts(*s.view).first()->isCollapsed());
+
+    s.channel->pushStdout(thoughtText(QStringLiteral("\n\nParticle update job signature differs."),
+                                      QStringLiteral("msg_think_1")));
+    QTest::qWait(400);
+    s.channel->pushStdout(thoughtText(QStringLiteral("\n\nChecking the caller next."),
+                                      QStringLiteral("msg_think_1")));
+    QCOMPARE(thoughts(*s.view).size(), 1);
+    QVERIFY(!thoughts(*s.view).first()->isCollapsed());
+
+    s.channel->pushStdout(toolStart(QStringLiteral("Read"), QStringLiteral("toolu_read")));
+    s.channel->pushStdout(toolDone(QStringLiteral("toolu_read"), QStringLiteral("ok")));
+
+    const QList<AcpMessageWidget *> cards = thoughts(*s.view);
+    QCOMPARE(cards.size(), 1);
+    QVERIFY(cards.first()->isCollapsed());
+    QCOMPARE(cards.first()->plainText(),
+             QStringLiteral("Compilation logs highlight a mismatch.\n\n"
+                            "Particle update job signature differs.\n\n"
+                            "Checking the caller next."));
+    int thoughtMsgs = 0;
+    for (const AcpMessage &m : s.model->messages()) {
+        if (m.role == QLatin1String("thought"))
+            ++thoughtMsgs;
+    }
+    QCOMPARE(thoughtMsgs, 1);
+}
+
+// Even when a thinking pause outlasts the wake-up idle delay and triggers an
+// unconfirmed promptEnded, the work-held turn must not fold immediately, and a
+// later delta with the same messageId must resume and reopen the same card.
+void TestAcpSessionViewWake::wakeUpThought_afterIdleEnd_sameMessageIdResumesAndReopensCard()
+{
+    Session s;
+    s.conn.setWakeIdleEndDelayMsForTest(120);
+    const int id = s.prompt(QStringLiteral("run the build"));
+    s.channel->pushStdout(toolStart(QStringLiteral("Bash"), QStringLiteral("toolu_bg")));
+    s.channel->pushStdout(update(QStringLiteral("async_task_spawned"),
+                                 {{QStringLiteral("asyncTaskId"), QStringLiteral("bg1")},
+                                  {QStringLiteral("name"), QStringLiteral("build")},
+                                  {QStringLiteral("canStop"), true},
+                                  {QStringLiteral("toolCallId"), QStringLiteral("toolu_bg")}}));
+    s.channel->pushStdout(toolDone(QStringLiteral("toolu_bg"), QStringLiteral("running")));
+    s.channel->pushStdout(agentText(QStringLiteral("Đang chạy: build"), QStringLiteral("msg_0")));
+    s.endPrompt(id);
+    QTest::qWait(400);
+
+    s.channel->pushStdout(update(QStringLiteral("async_task_state_update"),
+                                 {{QStringLiteral("asyncTaskId"), QStringLiteral("bg1")},
+                                  {QStringLiteral("state"), QStringLiteral("completed")}}));
+    s.channel->pushStdout(thoughtText(QStringLiteral("First paragraph."),
+                                      QStringLiteral("msg_think_long")));
+    QTRY_VERIFY(!s.model->isProcessing()); // unconfirmed idle-end fired
+    QCOMPARE(thoughts(*s.view).size(), 1); // work-held wake-up must not fold immediately
+    QVERIFY(thoughts(*s.view).first()->isCollapsed());
+
+    s.channel->pushStdout(thoughtText(QStringLiteral("\n\nSecond paragraph."),
+                                      QStringLiteral("msg_think_long")));
+    QCOMPARE(thoughts(*s.view).size(), 1);
+    QVERIFY(!thoughts(*s.view).first()->isCollapsed());
+    QCOMPARE(thoughts(*s.view).first()->plainText(),
+             QStringLiteral("First paragraph.\n\nSecond paragraph."));
+
+    s.channel->pushStdout(toolStart(QStringLiteral("Read"), QStringLiteral("toolu_read")));
+    QVERIFY(thoughts(*s.view).first()->isCollapsed());
+}
+
+// If a very long thinking pause outlasts even the wake-fold delay and folds
+// the turn, a resumed delta with the same messageId must unfold the tail card
+// and merge cleanly without duplicating the chunk.
+void TestAcpSessionViewWake::wakeUpThought_afterFold_sameMessageIdUnfoldsAndMerges()
+{
+    Session s;
+    s.conn.setWakeIdleEndDelayMsForTest(80);
+    s.view->setWakeTurnFoldDelayMsForTest(80);
+    const int id = s.prompt(QStringLiteral("run the build"));
+    s.channel->pushStdout(toolStart(QStringLiteral("Bash"), QStringLiteral("toolu_bg")));
+    s.channel->pushStdout(update(QStringLiteral("async_task_spawned"),
+                                 {{QStringLiteral("asyncTaskId"), QStringLiteral("bg1")},
+                                  {QStringLiteral("name"), QStringLiteral("build")},
+                                  {QStringLiteral("canStop"), true},
+                                  {QStringLiteral("toolCallId"), QStringLiteral("toolu_bg")}}));
+    s.channel->pushStdout(toolDone(QStringLiteral("toolu_bg"), QStringLiteral("running")));
+    s.channel->pushStdout(agentText(QStringLiteral("Đang chạy: build"), QStringLiteral("msg_0")));
+    s.endPrompt(id);
+    QTest::qWait(400);
+
+    s.channel->pushStdout(update(QStringLiteral("async_task_state_update"),
+                                 {{QStringLiteral("asyncTaskId"), QStringLiteral("bg1")},
+                                  {QStringLiteral("state"), QStringLiteral("completed")}}));
+    s.channel->pushStdout(thoughtText(QStringLiteral("Before long pause."),
+                                      QStringLiteral("msg_think_fold")));
+    QTRY_COMPARE(thoughts(*s.view).size(), 0); // wake-fold timer folded the turn
+
+    s.channel->pushStdout(thoughtText(QStringLiteral("\n\nAfter long pause."),
+                                      QStringLiteral("msg_think_fold")));
+    const QList<AcpMessageWidget *> cards = thoughts(*s.view);
+    QCOMPARE(cards.size(), 1);
+    QVERIFY(!cards.first()->isCollapsed());
+    QCOMPARE(cards.first()->plainText(),
+             QStringLiteral("Before long pause.\n\nAfter long pause."));
+
+    s.channel->pushStdout(toolStart(QStringLiteral("Read"), QStringLiteral("toolu_read")));
+    QVERIFY(cards.first()->isCollapsed());
 }
 
 QTEST_MAIN(TestAcpSessionViewWake)

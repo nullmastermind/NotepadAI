@@ -213,6 +213,7 @@ public slots:
     void onMessageChunk(const QString &text);
     void onMessageChunk(const QString &text, const QString &messageId);
     void onThoughtChunk(const QString &text);
+    void onThoughtChunk(const QString &text, const QString &messageId);
     void onToolCallReceived(const AcpProtocol::AcpToolCall &tc);
     void onToolCallUpdated(const AcpProtocol::AcpToolCallUpdate &update);
     void onPlanReceived(const QList<AcpProtocol::AcpPlanEntry> &plan);
@@ -337,6 +338,9 @@ private:
     QString m_resumableAssistantMessageId;
     int m_resumableAssistantMessageIndex = -1;
     int m_streamingThoughtMessageIndex = -1;
+    QString m_streamingThoughtMessageId;
+    QString m_resumableThoughtMessageId;
+    int m_resumableThoughtMessageIndex = -1;
     int m_streamingGoalJudgeAssistantIndex = -1;
     int m_streamingGoalJudgeThoughtIndex = -1;
     int m_goalJudgeTurnMessageBegin = -1;

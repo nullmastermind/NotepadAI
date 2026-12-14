@@ -970,7 +970,7 @@ void AcpConnection::cancelPrompt()
     if (hadBusyRetry)
         notePromptClosed();
     else
-        schedulePromptIdleEnd();
+        schedulePromptIdleEnd(kPromptIdleEndDelayMs);
 }
 
 void AcpConnection::setMode(const QString &id)
@@ -1158,14 +1158,16 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
             m_turnText += text; // only a catch-up reads it
         emit messageChunk(text, update.value(QStringLiteral("messageId")).toString());
     } else if (kind == QLatin1String("agent_thought_chunk")) {
+        const QString text = AcpProtocol::contentBlockToChunkText(
+            update.value(QStringLiteral("content")).toObject());
+        if (text.isEmpty())
+            return;
         m_promptProducedOutput = true;
         noteStreamingActivity();
         if (!AcpProtocol::subagentParentToolCallId(update).isEmpty())
             return; // same as a subagent's message chunk
         noteWakeReplyArrived(update);
-        const QString text = AcpProtocol::contentBlockToChunkText(
-            update.value(QStringLiteral("content")).toObject());
-        emit thoughtChunk(text);
+        emit thoughtChunk(text, update.value(QStringLiteral("messageId")).toString());
     } else if (kind == QLatin1String("tool_call")) {
         m_promptProducedOutput = true;
         noteStreamingActivity();
@@ -1859,6 +1861,7 @@ void AcpConnection::beginPrompt()
         return;
     }
     m_promptInFlight = true;
+    m_turnHadOpenPrompt = false;
     m_promptProducedOutput = false;
     m_turnEndConfirmed = false;
     m_turnCancelled = false;
@@ -1888,6 +1891,7 @@ void AcpConnection::notePromptOpened()
         m_openPrompts = 1;
     if (m_openPrompts++ == 0)
         beginPrompt();
+    m_turnHadOpenPrompt = true;
 }
 
 void AcpConnection::notePromptClosed()
@@ -1923,11 +1927,14 @@ void AcpConnection::noteModelCycleResult()
     endPrompt();
 }
 
-void AcpConnection::schedulePromptIdleEnd()
+void AcpConnection::schedulePromptIdleEnd(int delayMs)
 {
     if (!m_promptInFlight || m_openPrompts > 0 || m_busyRetryPending || hasOpenWork())
         return;
-    m_promptIdleEndTimer->start(kPromptIdleEndDelayMs);
+    const int ms = delayMs >= 0
+        ? delayMs
+        : (m_turnHadOpenPrompt ? kPromptIdleEndDelayMs : m_wakeIdleEndDelayMs);
+    m_promptIdleEndTimer->start(ms);
 }
 
 int AcpConnection::liveTaskIndex(const QString &taskId) const
@@ -2259,7 +2266,7 @@ void AcpConnection::applyCatchUp(const QList<QJsonObject> &replay)
         emit toolCallUpdated(u);
     }
     emitAsyncTasksIfChanged();
-    schedulePromptIdleEnd();
+    schedulePromptIdleEnd(kPromptIdleEndDelayMs);
 }
 
 void AcpConnection::trackToolCallStatus(const QString &toolCallId, const QString &status)
