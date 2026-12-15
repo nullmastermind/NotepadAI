@@ -46,12 +46,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: [ubuntu-24.04, windows-2022]
         qt_version: ["6.5"]
 
     runs-on: ${{ matrix.os }}
+    # Normal builds take 13-21 min; this only kills a hung build. Queue time
+    # is not covered: GitHub drops a job no runner acquires after ~15 min.
+    timeout-minutes: 60
 
-    steps:
+    # Anchored so build-macos reuses the exact same steps (*build-steps).
+    steps: &build-steps
       - name: Checkout Repository
         uses: actions/checkout@v6
 
@@ -104,13 +108,18 @@ jobs:
 
       - name: Install WebView2 SDK
         if: runner.os == 'Windows'
-        shell: bash
+        # pwsh, not bash: windows-2022 images from 20261207 on no longer put
+        # unzip on bash's PATH. Expand-Archive needs a .zip extension.
+        shell: pwsh
         run: |
-          curl -sL -o webview2.nupkg "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.3967.48"
-          unzip -q -o webview2.nupkg -d webview2-sdk
-          cp webview2-sdk/build/native/include/WebView2.h thirdparty/webview2/include/WebView2.h
-          cp webview2-sdk/build/native/include/WebView2EnvironmentOptions.h thirdparty/webview2/include/WebView2EnvironmentOptions.h
-          cp webview2-sdk/runtimes/win-x64/native/WebView2Loader.dll deploy/windows/WebView2Loader.dll
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'webview2.zip'
+          $sdk = Join-Path $env:RUNNER_TEMP 'webview2-sdk'
+          Invoke-WebRequest "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.3967.48" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $sdk -Force
+          Copy-Item "$sdk/build/native/include/WebView2.h" thirdparty/webview2/include/WebView2.h
+          Copy-Item "$sdk/build/native/include/WebView2EnvironmentOptions.h" thirdparty/webview2/include/WebView2EnvironmentOptions.h
+          Copy-Item "$sdk/runtimes/win-x64/native/WebView2Loader.dll" deploy/windows/WebView2Loader.dll
 
       - name: Setup Linux
         if: runner.os == 'Linux'
@@ -175,10 +184,33 @@ jobs:
           name: NotepadAI-Linux-AppImage-${{ steps.qt.outputs.suffix }}
           path: ${{ github.workspace }}/build/NotepadAI*.AppImage
 
+  # macOS runs on its own so that a hosted arm64 runner that is never acquired
+  # (the job ends "cancelled") does not skip the Windows/Linux release.
+  build-macos:
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+        qt_version: ["6.5"]
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    steps: *build-steps
+
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [version, build]
+    needs: [version, build, build-macos]
+    # Windows + Linux must succeed. A cancelled macOS job (not acquired, or
+    # timed out) is tolerated; a failed one (real breakage) blocks the release.
+    # !cancelled() rather than always(): a user-cancelled run still skips this.
+    if: >-
+      ${{ !cancelled()
+          && needs.version.result == 'success'
+          && needs.build.result == 'success'
+          && (needs.build-macos.result == 'success' || needs.build-macos.result == 'cancelled') }}
     permissions:
       contents: write
     env:
@@ -189,6 +221,40 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v7
+
+      # Runs before anything is tagged or published.
+      - name: Verify artifacts
+        run: |
+          shopt -s nullglob
+          missing=0
+          for suffix in qt65; do
+            exe=("NotepadAI-Windows-Installer-${suffix}"/NotepadAI*.exe)
+            if [ ${#exe[@]} -eq 0 ]; then
+              echo "::error::Windows installer missing: NotepadAI-Windows-Installer-${suffix}/NotepadAI*.exe"
+              missing=1
+            fi
+
+            zipdir="NotepadAI-Windows-Zip-${suffix}"
+            if [ ! -d "$zipdir" ] || [ -z "$(ls -A "$zipdir")" ]; then
+              echo "::error::Windows zip package missing or empty: ${zipdir}/"
+              missing=1
+            fi
+
+            appimage=("NotepadAI-Linux-AppImage-${suffix}"/NotepadAI*.AppImage)
+            if [ ${#appimage[@]} -eq 0 ]; then
+              echo "::error::Linux AppImage missing: NotepadAI-Linux-AppImage-${suffix}/NotepadAI*.AppImage"
+              missing=1
+            fi
+
+            dmg=("NotepadAI-macOS-${suffix}"/NotepadAI*.dmg)
+            if [ ${#dmg[@]} -eq 0 ]; then
+              echo "::warning::macOS build unavailable (runner capacity); releasing without the dmg"
+            fi
+          done
+          exit "$missing"
 
       - name: Create and push tag
         run: |
@@ -203,12 +269,10 @@ jobs:
             --title "${{ needs.version.outputs.tag }}" \
             --generate-notes
 
-      - name: Download all artifacts
-        uses: actions/download-artifact@v7
-
       - name: Upload release assets
         run: |
           TAG="${{ needs.version.outputs.tag }}"
+          shopt -s nullglob
           for suffix in qt65; do
             # Windows Installer
             mv "NotepadAI-Windows-Installer-${suffix}"/NotepadAI*.exe \
@@ -226,8 +290,12 @@ jobs:
                "NotepadAI-${TAG}-${suffix}-x86_64.AppImage"
             gh release upload "$TAG" "NotepadAI-${TAG}-${suffix}-x86_64.AppImage"
 
-            # macOS dmg
-            mv "NotepadAI-macOS-${suffix}"/NotepadAI*.dmg \
-               "NotepadAI-${TAG}-${suffix}.dmg"
-            gh release upload "$TAG" "NotepadAI-${TAG}-${suffix}.dmg"
+            # macOS dmg (absent when the macOS runner was never acquired)
+            dmg=("NotepadAI-macOS-${suffix}"/NotepadAI*.dmg)
+            if [ ${#dmg[@]} -gt 0 ]; then
+              mv "${dmg[@]}" "NotepadAI-${TAG}-${suffix}.dmg"
+              gh release upload "$TAG" "NotepadAI-${TAG}-${suffix}.dmg"
+            else
+              echo "No macOS dmg for ${suffix}; skipping."
+            fi
           done
