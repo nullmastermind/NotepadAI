@@ -314,6 +314,7 @@ private slots:
     void wakeUpThought_pausedMidStream_staysOneCard();
     void wakeUpThought_afterIdleEnd_sameMessageIdResumesAndReopensCard();
     void wakeUpThought_afterFold_sameMessageIdUnfoldsAndMerges();
+    void longLiveTurn_foldsOldStepsUnderTheLiveRow();
 
 private:
     QTemporaryDir m_settingsDir;
@@ -1187,6 +1188,48 @@ void TestAcpSessionViewWake::wakeUpThought_afterFold_sameMessageIdUnfoldsAndMerg
 
     s.channel->pushStdout(toolStart(QStringLiteral("Read"), QStringLiteral("toolu_read")));
     QVERIFY(cards.first()->isCollapsed());
+}
+
+// A running turn keeps only its newest steps as widgets: older finished ones
+// fold under the live row (a label says how many), a call still running and
+// the newest reply (the turn's report-to-be) stay, and when the turn ends it
+// folds as a whole under one row like any other.
+void TestAcpSessionViewWake::longLiveTurn_foldsOldStepsUnderTheLiveRow()
+{
+    Session s;
+    const int id = s.prompt(QStringLiteral("dig through the logs"));
+    s.channel->pushStdout(toolStart(QStringLiteral("Bash"), QStringLiteral("toolu_long"))); // never finishes
+    s.channel->pushStdout(agentText(QStringLiteral("starting"), QStringLiteral("msg_0")));
+    constexpr int kCalls = 2 * (AcpTranscriptTruncation::kLiveTurnKeepSteps
+                                + AcpTranscriptTruncation::kLiveTurnSlackSteps);
+    for (int i = 0; i < kCalls; ++i) {
+        const QString call = QStringLiteral("toolu_%1").arg(i);
+        s.channel->pushStdout(toolStart(QStringLiteral("Read"), call));
+        s.channel->pushStdout(toolDone(call, QStringLiteral("ok")));
+    }
+
+    const QStringList lines = transcript(*s.view);
+    const qsizetype cards = lines.filter(QStringLiteral("card ")).size();
+    QVERIFY2(cards <= AcpTranscriptTruncation::kLiveTurnKeepSteps
+                          + AcpTranscriptTruncation::kLiveTurnSlackSteps + 1,
+             qPrintable(QString::number(cards)));
+    QCOMPARE(lines.value(0), QStringLiteral("user: dig through the logs"));
+    QCOMPARE(lines.value(1), QStringLiteral("fold (live)"));
+    QVERIFY(lines.contains(QStringLiteral("card toolu_long")));
+    QVERIFY(lines.contains(QStringLiteral("assistant: starting")));
+    QCOMPARE(lines.last(), QStringLiteral("card toolu_%1").arg(kCalls - 1));
+    QVERIFY(!lines.contains(QStringLiteral("card toolu_0")));
+    auto *hidden = s.view->findChild<QLabel *>(QStringLiteral("acpLiveHiddenSteps"));
+    QVERIFY(hidden);
+    QVERIFY2(hidden->text().contains(QStringLiteral("hidden")), qPrintable(hidden->text()));
+
+    s.channel->pushStdout(toolDone(QStringLiteral("toolu_long"), QStringLiteral("done")));
+    s.channel->pushStdout(agentText(QStringLiteral("found it"), QStringLiteral("msg_1")));
+    s.endPrompt(id);
+    QTRY_COMPARE(transcript(*s.view), (QStringList{QStringLiteral("user: dig through the logs"),
+                                                   QStringLiteral("fold"),
+                                                   QStringLiteral("assistant: found it")}));
+    QTRY_VERIFY(!s.view->findChild<QLabel *>(QStringLiteral("acpLiveHiddenSteps")));
 }
 
 QTEST_MAIN(TestAcpSessionViewWake)

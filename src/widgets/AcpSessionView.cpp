@@ -1184,6 +1184,9 @@ void AcpSessionView::rebind(AcpSessionModel *model, AcpConnection *connection)
     m_liveTurnBegin = -1;
     resetLiveDiff();
     m_liveRowReopened = false;
+    m_liveHiddenLabel.clear(); // queued for deletion with the rest of the layout
+    m_liveHiddenSteps = 0;
+    m_liveCapFloor = 0;
     m_wakeFoldTimer->stop();
     m_foldHeldByForm = false;
     if (m_advisorBtn) m_advisorBtn->setChecked(false); // new session: advisor state unknown
@@ -1876,6 +1879,7 @@ void AcpSessionView::foldTurn(const AcpTurnFolding::Turn &turn)
         m_liveRow.clear();
         m_liveTurnBegin = -1;
         resetLiveDiff(); // makeFoldRow recounts the whole turn
+        dropLiveHiddenLabel(); // its steps are in turn.folded with the rest
         m_liveRowReopened = false;
         m_foldHeldByForm = false;
         m_foldHeldByWork = false;
@@ -1980,6 +1984,7 @@ void AcpSessionView::ensureLiveTurnRow()
             m_liveTurnBegin = begin;
             m_liveRowReopened = true;
             refreshResponseActions(false); // the report moves to the turn's new end
+            capLiveTurn();
             return;
         }
     }
@@ -1996,6 +2001,7 @@ void AcpSessionView::ensureLiveTurnRow()
     m_liveRow = row;
     m_liveTurnBegin = begin;
     m_liveRowReopened = false;
+    capLiveTurn(); // a session reopened mid-turn may already hold many steps
     syncTranscriptHostWidth();
 }
 
@@ -2026,10 +2032,117 @@ void AcpSessionView::dropLiveTurnRow()
     m_liveRow.clear();
     m_liveTurnBegin = -1;
     resetLiveDiff();
+    dropLiveHiddenLabel();
     m_liveRowReopened = false;
     m_foldHeldByForm = false;
     m_foldHeldByWork = false;
     m_wakeFoldTimer->stop();
+}
+
+void AcpSessionView::dropLiveHiddenLabel()
+{
+    if (m_liveHiddenLabel)
+        removeTranscriptWidget(m_liveHiddenLabel);
+    m_liveHiddenLabel.clear();
+    m_liveHiddenSteps = 0;
+    m_liveCapFloor = 0;
+}
+
+// Runs on every new timeline widget (maybeTruncateTranscript). Scans only from
+// m_liveCapFloor, which rises past every step it folds, so a long turn costs
+// O(steps still on screen) per event, not O(turn length).
+void AcpSessionView::capLiveTurn()
+{
+    if (!m_model || !m_transcriptLayout || !m_liveRow || m_liveTurnBegin < 0)
+        return;
+    const auto &timeline = m_model->timeline();
+    const auto &messages = m_model->messages();
+    const auto &toolCalls = m_model->toolCalls();
+    const int n = timeline.size();
+    m_liveCapFloor = qMin(m_liveCapFloor, n); // a goal-judge turn left the tail
+    const int from = qMax(m_liveTurnBegin + 1, m_liveCapFloor);
+    if (n - from <= AcpTranscriptTruncation::kLiveTurnKeepSteps
+                        + AcpTranscriptTruncation::kLiveTurnSlackSteps) {
+        return; // fewer entries than the threshold: no need to look closer
+    }
+    if (m_foldedMask.size() < n)
+        m_foldedMask.resize(n);
+
+    // The newest reply with text becomes the turn's report (AcpTurnFolding's
+    // survivor), which foldTurn never builds: it must keep its widget.
+    int report = -1;
+    for (int i = n - 1; i >= from && report < 0; --i) {
+        const AcpTimelineEntry &e = timeline.at(i);
+        if (e.kind == AcpTimelineEntry::Kind::Message && e.messageIndex >= 0
+            && e.messageIndex < messages.size()
+            && messages.at(e.messageIndex).role == QLatin1String("assistant")
+            && messageHasVisibleContent(messages.at(e.messageIndex))) {
+            report = i;
+        }
+    }
+    // A step stays while it may still change on screen: a running call (its
+    // card shows progress, a subagent's nested calls) or a streaming thought.
+    auto candidate = [&](int i) -> bool {
+        if (i == report || m_foldedMask.at(i) != 0)
+            return false;
+        const AcpTimelineEntry &e = timeline.at(i);
+        if (AcpTranscriptTruncation::isPinnedEntry(e, messages))
+            return false;
+        if (!widgetForTimelineEntry(e))
+            return false; // truncated, empty or a subagent's call: nothing to fold
+        if (e.kind == AcpTimelineEntry::Kind::Message)
+            return !m_model->isStreamingThought(e.messageIndex);
+        const auto tc = toolCalls.constFind(e.toolCallId);
+        return tc != toolCalls.constEnd() && tc->status != QLatin1String("pending")
+            && tc->status != QLatin1String("in_progress") && !tc->backgroundRunning;
+    };
+
+    // Rendered steps of the turn, oldest first; `held` = the lowest index kept
+    // for a reason other than age (it may become a candidate later).
+    QVector<int> steps;
+    steps.reserve(n - from);
+    int held = n;
+    for (int i = from; i < n; ++i) {
+        if (candidate(i)) {
+            steps.append(i);
+        } else if (held == n && m_foldedMask.at(i) == 0 && widgetForTimelineEntry(timeline.at(i))
+                   && !AcpTranscriptTruncation::isPinnedEntry(timeline.at(i), messages)) {
+            held = i;
+        }
+    }
+    if (steps.size() <= AcpTranscriptTruncation::kLiveTurnKeepSteps
+                            + AcpTranscriptTruncation::kLiveTurnSlackSteps) {
+        // Skip the folded / widgetless prefix next time.
+        m_liveCapFloor = qMin(held, steps.isEmpty() ? n : steps.first());
+        return;
+    }
+    const int excess = static_cast<int>(steps.size()) - AcpTranscriptTruncation::kLiveTurnKeepSteps;
+    for (int k = 0; k < excess; ++k) {
+        const int i = steps.at(k);
+        removeEntryWidget(timeline.at(i));
+        setEntryFolded(i, true);
+    }
+    m_liveHiddenSteps += excess;
+    m_liveCapFloor = qMin(held, steps.at(excess));
+
+    if (!m_liveHiddenLabel) {
+        auto *lab = new QLabel(m_transcriptHost);
+        lab->setObjectName(QStringLiteral("acpLiveHiddenSteps"));
+        lab->setAlignment(Qt::AlignHCenter);
+        lab->setWordWrap(true);
+        lab->setStyleSheet(QStringLiteral(
+            "QLabel { color: palette(placeholder-text); font-style: italic; padding: 4px 0px; }"));
+        lab->setFont(chatFont());
+        const int at = m_transcriptLayout->indexOf(m_liveRow);
+        if (at >= 0)
+            m_transcriptLayout->insertWidget(at + 1, lab);
+        else
+            insertTimelineWidget(lab, false);
+        m_liveHiddenLabel = lab;
+    }
+    m_liveHiddenLabel->setText(tr("%1 earlier steps hidden (expand the turn when it ends)")
+                                   .arg(m_liveHiddenSteps));
+    syncTranscriptHostWidth();
 }
 
 void AcpSessionView::setTurnExpanded(int turnBegin, bool expanded)
@@ -2236,6 +2349,7 @@ void AcpSessionView::rebuildTruncationPlaceholders(const AcpTranscriptTruncation
 void AcpSessionView::maybeTruncateTranscript()
 {
     if (!m_model || !m_transcriptLayout) return;
+    capLiveTurn(); // first: what it folds no longer counts toward the cap below
     const auto &timeline = m_model->timeline();
     const int n = timeline.size() - m_foldedCount; // folded entries have no widgets
     const bool alreadyTruncating = !m_truncatedMessageIndices.isEmpty()

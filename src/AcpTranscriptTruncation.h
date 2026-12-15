@@ -50,6 +50,15 @@ constexpr int kMaxVisibleEvents = 256;
 // right as a turn crosses the cap). Hydrate uses kMaxVisibleEvents as-is.
 constexpr int kLiveHysteresis = 32;
 
+// The running turn keeps only its newest steps (tool cards, thoughts,
+// intermediate replies) as widgets; older ones fold under its live "Worked
+// for" row (AcpSessionView::capLiveTurn) and come back when the user expands
+// the folded turn. A long agentic turn otherwise holds ~290 cards, and every
+// new card relayouts all of them. Folding starts past keep + slack and goes
+// down to keep, so widgets are removed in batches, not one per event.
+constexpr int kLiveTurnKeepSteps = 128;
+constexpr int kLiveTurnSlackSteps = 24;
+
 // Never-hidden roles. System is pinned in place but does NOT start a turn —
 // only user/goal messages do (otherwise a mid-turn system notice would steal
 // the previous tool-call as that turn's "summary").

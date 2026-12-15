@@ -359,6 +359,10 @@ private:
     // wake-up turn continues the newest turn: its fold row goes live again and
     // the turn refolds once the wake-up stays over (m_wakeFoldTimer).
     void foldCompletedTurns(bool includeNewest = false);
+    // Folds the running turn's oldest steps (kLiveTurnKeepSteps) under its
+    // live row; foldTurn later folds the rest of the turn with them.
+    void capLiveTurn();
+    void dropLiveHiddenLabel();
     void foldEndedTurn(qint64 endedMs = 0);
     void releaseFormHeldFold();
     void foldTurn(const AcpTurnFolding::Turn &turn);
@@ -661,6 +665,12 @@ private:
     // The live row is a folded turn's row gone live again: a wake-up turn
     // (background task result, no new prompt) continues the newest turn.
     bool m_liveRowReopened = false;
+    // capLiveTurn: steps of the running turn it folded, the label under the
+    // live row that says so, and the lowest timeline index that can still be
+    // a fold candidate (everything below is folded, pinned or has no widget).
+    int m_liveHiddenSteps = 0;
+    QPointer<QLabel> m_liveHiddenLabel;
+    int m_liveCapFloor = 0;
     // The newest turn ended while background work it started (tasks, Monitor
     // watches) still runs: that work wakes the agent again, so the turn stays
     // open, its row ticking and its cards untouched, until agentWorkPending()
