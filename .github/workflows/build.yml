@@ -203,20 +203,72 @@ jobs:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
     needs: [version, build, build-macos]
-    # Windows + Linux must succeed. A cancelled macOS job (not acquired, or
-    # timed out) is tolerated; a failed one (real breakage) blocks the release.
-    # !cancelled() rather than always(): a user-cancelled run still skips this.
-    if: >-
-      ${{ !cancelled()
-          && needs.version.result == 'success'
-          && needs.build.result == 'success'
-          && (needs.build-macos.result == 'success' || needs.build-macos.result == 'cancelled') }}
+    # Windows + Linux must succeed; the macOS result is judged by the
+    # "Check macOS build" step below, not here.
+    # always() rather than !cancelled(): a job-level !cancelled() proved false
+    # when a needed job (macOS, runner not acquired) was cancelled, which
+    # skipped the release (run 49566170442).
+    # User-cancel guard: a user cancel during the builds cancels them, so
+    # needs.build.result != 'success' and the release is skipped. Residual case:
+    # a user cancel after Windows/Linux finished while macOS is still queued
+    # still releases (without the dmg).
+    if: ${{ always() && needs.version.result == 'success' && needs.build.result == 'success' }}
     permissions:
       contents: write
+      actions: read
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
+      # Runs first, before anything is tagged or published. Tolerates a macOS
+      # job that never ran (cancelled/skipped, or "failure" with 0 steps);
+      # fails on a real macOS breakage (failure after steps ran).
+      - name: Check macOS build
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          MAC_RESULT: ${{ needs.build-macos.result }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          echo "$NEEDS_JSON"
+          warn() {
+            echo "::warning::macOS build $1 (likely runner not acquired / timed out); releasing without the dmg"
+          }
+          case "$MAC_RESULT" in
+            success)
+              echo "macOS build succeeded."
+              ;;
+            cancelled|skipped)
+              warn "$MAC_RESULT"
+              ;;
+            failure)
+              counts=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs" --paginate \
+                --jq '[.jobs[] | select(.name | startswith("build-macos")) | .steps | length] | add // 0')
+              # --jq runs once per page: sum the per-page counts, and refuse
+              # anything that is not a number rather than read it as 0.
+              steps=0
+              while read -r n; do
+                if ! [[ "$n" =~ ^[0-9]+$ ]]; then
+                  echo "::error::Could not count the macOS job's steps (got '${counts}')"
+                  exit 1
+                fi
+                steps=$((steps + n))
+              done <<< "$counts"
+              echo "build-macos steps run: ${steps}"
+              if [ "$steps" -eq 0 ]; then
+                warn "failure with 0 steps"
+              else
+                echo "::error::macOS build failed after running ${steps} steps; not releasing"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Unexpected macOS build result '${MAC_RESULT}'; not releasing"
+              exit 1
+              ;;
+          esac
+
       - name: Checkout Repository
         uses: actions/checkout@v6
         with:
