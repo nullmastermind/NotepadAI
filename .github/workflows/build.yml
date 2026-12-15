@@ -208,21 +208,29 @@ jobs:
     # always() rather than !cancelled(): a job-level !cancelled() proved false
     # when a needed job (macOS, runner not acquired) was cancelled, which
     # skipped the release (run 49566170442).
-    # User-cancel guard: a user cancel during the builds cancels them, so
-    # needs.build.result != 'success' and the release is skipped. Residual case:
-    # a user cancel after Windows/Linux finished while macOS is still queued
-    # still releases (without the dmg).
+    # User-cancel guard: a user cancel during the Windows/Linux builds cancels
+    # them, so needs.build.result != 'success' and this job is skipped. A user
+    # cancel while macOS is queued or building, or a macOS timeout, is caught by
+    # "Check macOS build", which only lets a cancelled/failed macOS job through
+    # when GitHub itself dropped it ("not acquired by Runner"). Remaining edge:
+    # a user cancel that lands while this release job itself is running is not
+    # honoured, as an always() job is not cancelled; before that, all is gated.
     if: ${{ always() && needs.version.result == 'success' && needs.build.result == 'success' }}
     permissions:
       contents: write
       actions: read
+      checks: read
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
-      # Runs first, before anything is tagged or published. Tolerates a macOS
-      # job that never ran (cancelled/skipped, or "failure" with 0 steps);
-      # fails on a real macOS breakage (failure after steps ran).
+      # Runs first, before anything is tagged or published. Fail-closed: the
+      # release goes out without the dmg only when every macOS job is
+      # cancelled/failure with 0 steps AND carries GitHub's "The job was not
+      # acquired by Runner ..." annotation (seen in runs 49566170442,
+      # 49555553720, 49297789822, 48512559996, 41649372077). A user cancel
+      # ("The run was canceled by @..."), a timeout or a real build failure
+      # (steps ran), an unexpected result or any API error exits 1.
       - name: Check macOS build
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
@@ -232,42 +240,64 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           echo "$NEEDS_JSON"
-          warn() {
-            echo "::warning::macOS build $1 (likely runner not acquired / timed out); releasing without the dmg"
+          fail() {
+            echo "::error::$1; not releasing"
+            exit 1
           }
           case "$MAC_RESULT" in
             success)
               echo "macOS build succeeded."
+              exit 0
               ;;
-            cancelled|skipped)
-              warn "$MAC_RESULT"
-              ;;
-            failure)
-              counts=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs" --paginate \
-                --jq '[.jobs[] | select(.name | startswith("build-macos")) | .steps | length] | add // 0')
-              # --jq runs once per page: sum the per-page counts, and refuse
-              # anything that is not a number rather than read it as 0.
-              steps=0
-              while read -r n; do
-                if ! [[ "$n" =~ ^[0-9]+$ ]]; then
-                  echo "::error::Could not count the macOS job's steps (got '${counts}')"
-                  exit 1
-                fi
-                steps=$((steps + n))
-              done <<< "$counts"
-              echo "build-macos steps run: ${steps}"
-              if [ "$steps" -eq 0 ]; then
-                warn "failure with 0 steps"
-              else
-                echo "::error::macOS build failed after running ${steps} steps; not releasing"
-                exit 1
-              fi
+            cancelled|failure)
               ;;
             *)
-              echo "::error::Unexpected macOS build result '${MAC_RESULT}'; not releasing"
-              exit 1
+              # skipped cannot happen once version succeeded: unexpected too.
+              fail "Unexpected macOS build result '${MAC_RESULT}'"
               ;;
           esac
+
+          # One line "<job id> <steps run>" per macOS job.
+          if ! jobs=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs" --paginate \
+                --jq '.jobs[] | select(.name | startswith("build-macos")) | "\(.id) \(.steps | length)"'); then
+            fail "Could not list the jobs of run ${RUN_ID} attempt ${RUN_ATTEMPT}"
+          fi
+          [ -n "$jobs" ] || fail "macOS build ${MAC_RESULT}, but no build-macos job found in the run"
+          mapfile -t job_lines <<< "$jobs"
+
+          for line in "${job_lines[@]}"; do
+            read -r id steps extra <<< "$line"
+            if ! [[ "$id" =~ ^[0-9]+$ && "$steps" =~ ^[0-9]+$ && -z "$extra" ]]; then
+              fail "Unexpected macOS job line '${line}'"
+            fi
+            echo "build-macos job ${id}: ${steps} steps run"
+            if [ "$steps" -ne 0 ]; then
+              fail "macOS job ${id} ${MAC_RESULT} after running ${steps} steps (real failure, timeout or user cancel mid-build)"
+            fi
+
+            # Per annotations page: "<not-acquired count> <canceled-by count>".
+            if ! counts=$(gh api "repos/${REPO}/check-runs/${id}/annotations" --paginate \
+                  --jq '"\([.[] | select(.message | contains("not acquired by Runner"))] | length) \([.[] | select(.message | contains("was canceled by"))] | length)"'); then
+              fail "Could not read the annotations of macOS job ${id}"
+            fi
+            acquired_msgs=0
+            cancel_msgs=0
+            while read -r a c rest; do
+              if ! [[ "$a" =~ ^[0-9]+$ && "$c" =~ ^[0-9]+$ && -z "$rest" ]]; then
+                fail "Unexpected annotation counts '${counts}' for macOS job ${id}"
+              fi
+              acquired_msgs=$((acquired_msgs + a))
+              cancel_msgs=$((cancel_msgs + c))
+            done <<< "$counts"
+            if [ "$cancel_msgs" -gt 0 ]; then
+              fail "macOS job ${id} was cancelled by a user"
+            fi
+            if [ "$acquired_msgs" -eq 0 ]; then
+              fail "macOS job ${id} ${MAC_RESULT} with 0 steps but no \"not acquired by Runner\" annotation"
+            fi
+          done
+
+          echo "::warning::macOS build ${MAC_RESULT}: GitHub did not acquire a macOS runner (capacity); releasing without the dmg"
 
       - name: Checkout Repository
         uses: actions/checkout@v6
