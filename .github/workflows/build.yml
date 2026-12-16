@@ -226,11 +226,15 @@ jobs:
     steps:
       # Runs first, before anything is tagged or published. Fail-closed: the
       # release goes out without the dmg only when every macOS job is
-      # cancelled/failure with 0 steps AND carries GitHub's "The job was not
+      # cancelled/failure/abandoned with 0 steps AND carries GitHub's "The job was not
       # acquired by Runner ..." annotation (seen in runs 49566170442,
       # 49555553720, 49297789822, 48512559996, 41649372077). A user cancel
       # ("The run was canceled by @..."), a timeout or a real build failure
       # (steps ran), an unexpected result or any API error exits 1.
+      # GitHub reports a never-acquired job to needs.<job>.result as the
+      # undocumented value "abandoned", while the jobs API conclusion says
+      # "cancelled" (run 49578199423). That value is most likely also why the
+      # job-level !cancelled() came out false in run 49566170442.
       - name: Check macOS build
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
@@ -249,7 +253,7 @@ jobs:
               echo "macOS build succeeded."
               exit 0
               ;;
-            cancelled|failure)
+            cancelled|failure|abandoned)
               ;;
             *)
               # skipped cannot happen once version succeeded: unexpected too.
