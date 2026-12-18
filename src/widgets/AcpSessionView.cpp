@@ -2619,6 +2619,11 @@ void AcpSessionView::onToolCallAddedOrUpdated(const QString &toolCallId)
         return;
     }
 
+    // The strip lists calls whose cards may be folded away (the turn ended and
+    // folded while they ran on), so it is refreshed before the card is looked up.
+    if (tc.backgroundRunning || (m_backgroundTasksStrip && m_backgroundTasksStrip->containsToolCall(toolCallId)))
+        refreshBackgroundTasksStrip();
+
     auto *card = m_toolCallCards.value(toolCallId, nullptr);
     if (!card) {
         if (m_truncatedToolCallIds.contains(toolCallId)) return;
@@ -2637,9 +2642,6 @@ void AcpSessionView::onToolCallAddedOrUpdated(const QString &toolCallId)
         scrollToBottomDeferred();
     } else {
         card->apply(cardUpdateFrom(tc));
-    }
-    if (tc.backgroundRunning || (m_backgroundTasksStrip && m_backgroundTasksStrip->containsToolCall(toolCallId))) {
-        refreshBackgroundTasksStrip();
     }
 }
 

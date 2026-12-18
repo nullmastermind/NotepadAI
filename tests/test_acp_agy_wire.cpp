@@ -1186,7 +1186,10 @@ void TestAcpAgyWire::toolCard_rendersResourceLinkAndFormattedTitlesAndPendingAsk
 
     // 3. Pending ask_question shows waiting glyph instead of spinning gear, and
     // AcpSessionView reports isWaitingForUser() once the turn ends.
+    // agy advertises loadSession + session/list, which is what makes the
+    // connection track call statuses (questionAwaitsAnswer reads them).
     Session s;
+    s.enableCatchUp();
     AcpSessionView view(s.model.get(), &s.conn, nullptr);
     const int id = s.prompt(QStringLiteral("ask me"));
     s.push(kAskStart);
@@ -1206,7 +1209,10 @@ void TestAcpAgyWire::toolCard_rendersResourceLinkAndFormattedTitlesAndPendingAsk
     QVERIFY(hasWaitingGlyph);
 
     // Embedded resource + audio in contentBlockToChunkText.
-    QCOMPARE(AcpProtocol::contentBlockToChunkText(obj(R"({"type":"resource","resource":{"uri":"file:///x","text":"hello"}})")),
+    // Not a raw string: moc reads the "//" of file:/// inside one as a comment
+    // and loses the closing parentheses ("missing ')' in macro usage").
+    QCOMPARE(AcpProtocol::contentBlockToChunkText(
+                 obj("{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x\",\"text\":\"hello\"}}")),
              QStringLiteral("hello"));
     QCOMPARE(AcpProtocol::contentBlockToChunkText(obj(R"({"type":"audio","mimeType":"audio/wav"})")),
              QStringLiteral("[audio]"));
@@ -1241,7 +1247,7 @@ void TestAcpAgyWire::planWidget_handlesSkippedAndFailedSteps()
     widget.setAgentIdle(true);
 
     // No pending/in_progress steps left -> Resume button stays hidden.
-    const auto *resumeBtn = widget.findChild<QPushButton *>();
+    auto *resumeBtn = widget.findChild<QPushButton *>();
     QVERIFY(resumeBtn);
     QVERIFY(resumeBtn->isHidden());
 
@@ -1350,7 +1356,10 @@ void TestAcpAgyWire::authLogoutTierAndEagerMcp()
     channel->written.clear();
     channel->pushStdout(QByteArrayLiteral(R"({"jsonrpc":"2.0","id":)")
                         + QByteArray::number(retryNew.value(QStringLiteral("id")).toInt())
-                        + QByteArrayLiteral(R"(,"result":{"sessionId":"s_auth","_meta":{"antigravity":{"tier":{"id":"pro","name":"Google AI Pro","upgradeUri":"https://one.google.com"}}}}})") + '\n');
+                        // Not a raw string: moc reads the "//" of https:// inside one as a comment.
+                        + QByteArrayLiteral(",\"result\":{\"sessionId\":\"s_auth\",\"_meta\":{\"antigravity\":{\"tier\":"
+                                            "{\"id\":\"pro\",\"name\":\"Google AI Pro\",\"upgradeUri\":\"https://one.google.com\"}}}}}")
+                        + '\n');
     QCOMPARE(conn.sessionId(), QStringLiteral("s_auth"));
     QVERIFY(conn.tierInfo().has_value());
     QCOMPARE(conn.tierInfo()->name, QStringLiteral("Google AI Pro"));

@@ -95,7 +95,10 @@ void TestGrillMeMcp::listsGrillMeTool()
     QVERIFY(description.contains(QLatin1String("needs clarification")));
     QVERIFY(description.contains(QLatin1String("no answer")));
     QVERIFY(description.contains(QLatin1String("`recommended`")));
-    QVERIFY(description.size() < 1700); // one dense paragraph, not a rulebook
+    // The closing plan summary is plain chat, never a form round.
+    QVERIFY(description.contains(QLatin1String("is never a form question")));
+    // One dense paragraph, not a rulebook (1.8k with the closing-summary rule).
+    QVERIFY(description.size() < 2000);
     QVERIFY(description.contains(QLatin1String("END YOUR TURN")));
     const QJsonObject schema = tool.value(QStringLiteral("inputSchema")).toObject();
     QCOMPARE(schema.value(QStringLiteral("required")).toArray(), QJsonArray{QStringLiteral("questions")});

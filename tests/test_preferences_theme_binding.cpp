@@ -64,7 +64,7 @@ private slots:
     void combo_initialSelectionMatchesSetting();
     void combo_changingComboDoesNotWriteUntilApply();
     void combo_applyWritesSetting();
-    void combo_initialFallsBackToFirstWhenSettingMissing();
+    void combo_initialShowsDefaultWhenSettingMissing();
 
 private:
     QTemporaryDir tempDir;
@@ -119,7 +119,8 @@ void TestPreferencesThemeBinding::combo_changingComboDoesNotWriteUntilApply()
     bindThemeCombo(&combo, &s, &pending);
 
     const auto before = s.theme();
-    combo.setCurrentIndex(2);
+    // Any index other than the current one (the default theme is Dark, index 2).
+    combo.setCurrentIndex(combo.currentIndex() == 1 ? 2 : 1);
     QCOMPARE(s.theme(), before);
     QVERIFY(pending.isDirty());
 }
@@ -140,14 +141,15 @@ void TestPreferencesThemeBinding::combo_applyWritesSetting()
     QCOMPARE(s.theme(), ApplicationSettings::Light);
 }
 
-void TestPreferencesThemeBinding::combo_initialFallsBackToFirstWhenSettingMissing()
+void TestPreferencesThemeBinding::combo_initialShowsDefaultWhenSettingMissing()
 {
     ApplicationSettings s;
     PreferencesPendingEdits pending(&s);
     QComboBox combo;
     bindThemeCombo(&combo, &s, &pending);
 
-    QCOMPARE(combo.currentIndex(), 0);
+    // No stored value: the combo shows the setting's default (Dark).
+    QCOMPARE(combo.currentData().toInt(), static_cast<int>(ApplicationSettings::Dark));
 }
 
 QTEST_MAIN(TestPreferencesThemeBinding)

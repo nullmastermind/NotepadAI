@@ -435,6 +435,19 @@ QJsonObject takeRequest(const QByteArray &written, qsizetype *from, const char *
     return {};
 }
 
+// Waits for the next `method` request. Not QTRY_VERIFY(takeRequest(...)):
+// that evaluates its expression again after it turns true, and takeRequest
+// moves the cursor, so the request it found is gone by the final check.
+QJsonObject waitRequest(const QByteArray &written, qsizetype *from, const char *method)
+{
+    QJsonObject request;
+    QTest::qWaitFor([&]() {
+        request = takeRequest(written, from, method);
+        return !request.isEmpty();
+    });
+    return request;
+}
+
 QByteArray answer(const QJsonObject &request, const QJsonObject &result)
 {
     return frame({{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
@@ -463,7 +476,9 @@ void TestAcpSessionViewWake::agyBackgroundCommand_keepsTurnOpenUntilItsWakeUpRep
     caps.sessionLoad = true;
     caps.sessionList = true;
     s.conn.setCapabilitiesForTest(caps);
-    s.conn.setCatchUpTimingForTest(10, 150);
+    // Settle also bounds how long a due wake-up reply keeps the work pending:
+    // it must outlast the 500 ms waits below.
+    s.conn.setCatchUpTimingForTest(10, 3000);
 
     const int id = s.prompt(QStringLiteral("click Play Now"));
     s.channel->pushStdout(agyUpdate(kAgyCmdStart));
@@ -480,14 +495,14 @@ void TestAcpSessionViewWake::agyBackgroundCommand_keepsTurnOpenUntilItsWakeUpRep
 
     qsizetype read = 0;
     QJsonObject req;
-    QTRY_VERIFY(!(req = takeRequest(s.channel->written, &read, "session/list")).isEmpty());
+    QVERIFY(!(req = waitRequest(s.channel->written, &read, "session/list")).isEmpty());
     s.channel->pushStdout(answer(req, agyList(QStringLiteral("2026-11-16T17:09:33Z")))); // baseline
 
     // The command ended; agy has recorded it but not yet replied (its reply
     // once came 36 s later): the turn is still not over.
-    QTRY_VERIFY(!(req = takeRequest(s.channel->written, &read, "session/list")).isEmpty());
+    QVERIFY(!(req = waitRequest(s.channel->written, &read, "session/list")).isEmpty());
     s.channel->pushStdout(answer(req, agyList(QStringLiteral("2026-11-16T17:09:52Z"))));
-    QTRY_VERIFY(!(req = takeRequest(s.channel->written, &read, "session/load")).isEmpty());
+    QVERIFY(!(req = waitRequest(s.channel->written, &read, "session/load")).isEmpty());
     for (const char *u : {kAgyUser, kAgyCmdDone, kAgyWaiting})
         s.channel->pushStdout(agyUpdate(u));
     s.channel->pushStdout(answer(req, {}));
@@ -497,9 +512,9 @@ void TestAcpSessionViewWake::agyBackgroundCommand_keepsTurnOpenUntilItsWakeUpRep
     QVERIFY(s.conn.agentWorkPending());
 
     // agy's wake-up reply: the turn ends with it.
-    QTRY_VERIFY(!(req = takeRequest(s.channel->written, &read, "session/list")).isEmpty());
+    QVERIFY(!(req = waitRequest(s.channel->written, &read, "session/list")).isEmpty());
     s.channel->pushStdout(answer(req, agyList(QStringLiteral("2026-11-16T17:10:30Z"))));
-    QTRY_VERIFY(!(req = takeRequest(s.channel->written, &read, "session/load")).isEmpty());
+    QVERIFY(!(req = waitRequest(s.channel->written, &read, "session/load")).isEmpty());
     for (const char *u : {kAgyUser, kAgyCmdDone, kAgyWaiting, kAgyReply})
         s.channel->pushStdout(agyUpdate(u));
     s.channel->pushStdout(answer(req, {}));
@@ -1208,6 +1223,9 @@ void TestAcpSessionViewWake::longLiveTurn_foldsOldStepsUnderTheLiveRow()
         s.channel->pushStdout(toolDone(call, QStringLiteral("ok")));
     }
 
+    // Widgets a layout takes while its parent is visible show on a queued
+    // event: let it run before reading what is on screen.
+    QTest::qWait(50);
     const QStringList lines = transcript(*s.view);
     const qsizetype cards = lines.filter(QStringLiteral("card ")).size();
     QVERIFY2(cards <= AcpTranscriptTruncation::kLiveTurnKeepSteps
