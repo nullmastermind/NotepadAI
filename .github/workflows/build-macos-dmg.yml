@@ -1,0 +1,125 @@
+name: Rebuild macOS dmg for a tag
+
+# Rebuilds only the macOS dmg of an existing v0.0.N tag, for a release that
+# went out without it (no macOS arm64 runner was acquired). It publishes
+# nothing: the dmg is a run artifact, named as build.yml's "Upload release
+# assets" step names the release asset, to be attached to the release by hand.
+#
+# Mirrors build.yml's build-macos job (the *build-steps list): "Checkout
+# Repository", "Compute Qt suffix", "Set VERSION in CMakeLists.txt",
+# "Install Qt", "Configure", "Build", "Build MacOS Targets", "Upload MacOS
+# dmg", and the dmg naming in "Upload release assets". Change them together.
+# Left out on purpose: the Windows/Linux-only steps and "Upload Sentry Debug
+# Symbols" (the symbols of the tag's build need no second upload).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Existing tag to rebuild, e.g. v0.0.157"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-dmg-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos-dmg:
+    strategy:
+      matrix:
+        os: [macos-15]
+        qt_version: ["6.5"]
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    steps:
+      - name: Validate tag and derive version
+        id: version
+        shell: bash
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if ! [[ "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::ref must be a tag like v0.0.157, got '${REF}'"
+            exit 1
+          fi
+          VERSION="${REF#v}"
+          echo "tag=${REF}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Rebuilding ${REF} (version ${VERSION})"
+
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Compute Qt suffix
+        id: qt
+        shell: bash
+        env:
+          QT_VERSION: ${{ matrix.qt_version }}
+        run: echo "suffix=qt$(echo "$QT_VERSION" | tr -d '.')" >> "$GITHUB_OUTPUT"
+
+      - name: Set VERSION in CMakeLists.txt
+        shell: bash
+        env:
+          VER: ${{ steps.version.outputs.version }}
+        run: |
+          if [[ "$OSTYPE" == darwin* ]]; then
+            sed -i '' 's/^\([[:space:]]*VERSION[[:space:]]*\).*/\1'"$VER"'/' CMakeLists.txt
+          else
+            sed -i 's/^\([[:space:]]*VERSION[[:space:]]*\).*/\1'"$VER"'/' CMakeLists.txt
+          fi
+          grep -n '^[[:space:]]*VERSION' CMakeLists.txt
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ matrix.qt_version }}
+          # qtimageformats: WebP/TIFF/ICNS plugins for the image preview.
+          # qtmultimedia / qtpdf: the audio, video and PDF preview plugin.
+          modules: qt5compat qtimageformats qtmultimedia qtpdf
+          cache: true
+
+      # build.yml passes -DAPP_DISTRIBUTION=${{ env.DISTRIBUTION }}, which is
+      # empty on macOS (only "Setup Linux" sets it).
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DAPP_DISTRIBUTION=
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Build MacOS Targets
+        run: cmake --build build --target dmg --parallel
+
+      # Same name as build.yml's "Upload release assets": NotepadAI-${TAG}-${suffix}.dmg
+      - name: Rename the dmg
+        id: dmg
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          SUFFIX: ${{ steps.qt.outputs.suffix }}
+        run: |
+          shopt -s nullglob
+          dmg=(build/NotepadAI*.dmg)
+          if [ ${#dmg[@]} -ne 1 ]; then
+            echo "::error::Expected exactly one build/NotepadAI*.dmg, found ${#dmg[@]}: ${dmg[*]}"
+            exit 1
+          fi
+          name="NotepadAI-${TAG}-${SUFFIX}.dmg"
+          mkdir -p dist
+          mv "${dmg[0]}" "dist/${name}"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          ls -l dist
+
+      - name: Upload dmg
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.dmg.outputs.name }}
+          path: dist/${{ steps.dmg.outputs.name }}
+          if-no-files-found: error

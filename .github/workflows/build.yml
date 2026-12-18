@@ -46,12 +46,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: [ubuntu-24.04, windows-2022]
         qt_version: ["6.5"]
 
     runs-on: ${{ matrix.os }}
+    # Normal builds take 13-21 min; this only kills a hung build. Queue time
+    # is not covered: GitHub drops a job no runner acquires after ~15 min.
+    timeout-minutes: 60
 
-    steps:
+    # Anchored so build-macos reuses the exact same steps (*build-steps).
+    steps: &build-steps
       - name: Checkout Repository
         uses: actions/checkout@v6
 
@@ -104,13 +108,18 @@ jobs:
 
       - name: Install WebView2 SDK
         if: runner.os == 'Windows'
-        shell: bash
+        # pwsh, not bash: windows-2022 images from 20261207 on no longer put
+        # unzip on bash's PATH. Expand-Archive needs a .zip extension.
+        shell: pwsh
         run: |
-          curl -sL -o webview2.nupkg "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.3967.48"
-          unzip -q -o webview2.nupkg -d webview2-sdk
-          cp webview2-sdk/build/native/include/WebView2.h thirdparty/webview2/include/WebView2.h
-          cp webview2-sdk/build/native/include/WebView2EnvironmentOptions.h thirdparty/webview2/include/WebView2EnvironmentOptions.h
-          cp webview2-sdk/runtimes/win-x64/native/WebView2Loader.dll deploy/windows/WebView2Loader.dll
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'webview2.zip'
+          $sdk = Join-Path $env:RUNNER_TEMP 'webview2-sdk'
+          Invoke-WebRequest "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.3967.48" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $sdk -Force
+          Copy-Item "$sdk/build/native/include/WebView2.h" thirdparty/webview2/include/WebView2.h
+          Copy-Item "$sdk/build/native/include/WebView2EnvironmentOptions.h" thirdparty/webview2/include/WebView2EnvironmentOptions.h
+          Copy-Item "$sdk/runtimes/win-x64/native/WebView2Loader.dll" deploy/windows/WebView2Loader.dll
 
       - name: Setup Linux
         if: runner.os == 'Linux'
@@ -175,20 +184,163 @@ jobs:
           name: NotepadAI-Linux-AppImage-${{ steps.qt.outputs.suffix }}
           path: ${{ github.workspace }}/build/NotepadAI*.AppImage
 
+  # macOS runs on its own so that a hosted arm64 runner that is never acquired
+  # (the job ends "cancelled") does not skip the Windows/Linux release.
+  build-macos:
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+        qt_version: ["6.5"]
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    steps: *build-steps
+
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [version, build]
+    needs: [version, build, build-macos]
+    # Windows + Linux must succeed; the macOS result is judged by the
+    # "Check macOS build" step below, not here.
+    # always() rather than !cancelled(): a job-level !cancelled() proved false
+    # when a needed job (macOS, runner not acquired) was cancelled, which
+    # skipped the release (run 49566170442).
+    # User-cancel guard: a user cancel during the Windows/Linux builds cancels
+    # them, so needs.build.result != 'success' and this job is skipped. A user
+    # cancel while macOS is queued or building, or a macOS timeout, is caught by
+    # "Check macOS build", which only lets a cancelled/failed macOS job through
+    # when GitHub itself dropped it ("not acquired by Runner"). Remaining edge:
+    # a user cancel that lands while this release job itself is running is not
+    # honoured, as an always() job is not cancelled; before that, all is gated.
+    if: ${{ always() && needs.version.result == 'success' && needs.build.result == 'success' }}
     permissions:
       contents: write
+      actions: read
+      checks: read
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
+      # Runs first, before anything is tagged or published. Fail-closed: the
+      # release goes out without the dmg only when every macOS job is
+      # cancelled/failure/abandoned with 0 steps AND carries GitHub's "The job was not
+      # acquired by Runner ..." annotation (seen in runs 49566170442,
+      # 49555553720, 49297789822, 48512559996, 41649372077). A user cancel
+      # ("The run was canceled by @..."), a timeout or a real build failure
+      # (steps ran), an unexpected result or any API error exits 1.
+      # GitHub reports a never-acquired job to needs.<job>.result as the
+      # undocumented value "abandoned", while the jobs API conclusion says
+      # "cancelled" (run 49578199423). That value is most likely also why the
+      # job-level !cancelled() came out false in run 49566170442.
+      - name: Check macOS build
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          MAC_RESULT: ${{ needs.build-macos.result }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          echo "$NEEDS_JSON"
+          fail() {
+            echo "::error::$1; not releasing"
+            exit 1
+          }
+          case "$MAC_RESULT" in
+            success)
+              echo "macOS build succeeded."
+              exit 0
+              ;;
+            cancelled|failure|abandoned)
+              ;;
+            *)
+              # skipped cannot happen once version succeeded: unexpected too.
+              fail "Unexpected macOS build result '${MAC_RESULT}'"
+              ;;
+          esac
+
+          # One line "<job id> <steps run>" per macOS job.
+          if ! jobs=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs" --paginate \
+                --jq '.jobs[] | select(.name | startswith("build-macos")) | "\(.id) \(.steps | length)"'); then
+            fail "Could not list the jobs of run ${RUN_ID} attempt ${RUN_ATTEMPT}"
+          fi
+          [ -n "$jobs" ] || fail "macOS build ${MAC_RESULT}, but no build-macos job found in the run"
+          mapfile -t job_lines <<< "$jobs"
+
+          for line in "${job_lines[@]}"; do
+            read -r id steps extra <<< "$line"
+            if ! [[ "$id" =~ ^[0-9]+$ && "$steps" =~ ^[0-9]+$ && -z "$extra" ]]; then
+              fail "Unexpected macOS job line '${line}'"
+            fi
+            echo "build-macos job ${id}: ${steps} steps run"
+            if [ "$steps" -ne 0 ]; then
+              fail "macOS job ${id} ${MAC_RESULT} after running ${steps} steps (real failure, timeout or user cancel mid-build)"
+            fi
+
+            # Per annotations page: "<not-acquired count> <canceled-by count>".
+            if ! counts=$(gh api "repos/${REPO}/check-runs/${id}/annotations" --paginate \
+                  --jq '"\([.[] | select(.message | contains("not acquired by Runner"))] | length) \([.[] | select(.message | contains("was canceled by"))] | length)"'); then
+              fail "Could not read the annotations of macOS job ${id}"
+            fi
+            acquired_msgs=0
+            cancel_msgs=0
+            while read -r a c rest; do
+              if ! [[ "$a" =~ ^[0-9]+$ && "$c" =~ ^[0-9]+$ && -z "$rest" ]]; then
+                fail "Unexpected annotation counts '${counts}' for macOS job ${id}"
+              fi
+              acquired_msgs=$((acquired_msgs + a))
+              cancel_msgs=$((cancel_msgs + c))
+            done <<< "$counts"
+            if [ "$cancel_msgs" -gt 0 ]; then
+              fail "macOS job ${id} was cancelled by a user"
+            fi
+            if [ "$acquired_msgs" -eq 0 ]; then
+              fail "macOS job ${id} ${MAC_RESULT} with 0 steps but no \"not acquired by Runner\" annotation"
+            fi
+          done
+
+          echo "::warning::macOS build ${MAC_RESULT}: GitHub did not acquire a macOS runner (capacity); releasing without the dmg"
+
       - name: Checkout Repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v7
+
+      # Runs before anything is tagged or published.
+      - name: Verify artifacts
+        run: |
+          shopt -s nullglob
+          missing=0
+          for suffix in qt65; do
+            exe=("NotepadAI-Windows-Installer-${suffix}"/NotepadAI*.exe)
+            if [ ${#exe[@]} -eq 0 ]; then
+              echo "::error::Windows installer missing: NotepadAI-Windows-Installer-${suffix}/NotepadAI*.exe"
+              missing=1
+            fi
+
+            zipdir="NotepadAI-Windows-Zip-${suffix}"
+            if [ ! -d "$zipdir" ] || [ -z "$(ls -A "$zipdir")" ]; then
+              echo "::error::Windows zip package missing or empty: ${zipdir}/"
+              missing=1
+            fi
+
+            appimage=("NotepadAI-Linux-AppImage-${suffix}"/NotepadAI*.AppImage)
+            if [ ${#appimage[@]} -eq 0 ]; then
+              echo "::error::Linux AppImage missing: NotepadAI-Linux-AppImage-${suffix}/NotepadAI*.AppImage"
+              missing=1
+            fi
+
+            dmg=("NotepadAI-macOS-${suffix}"/NotepadAI*.dmg)
+            if [ ${#dmg[@]} -eq 0 ]; then
+              echo "::warning::macOS build unavailable (runner capacity); releasing without the dmg"
+            fi
+          done
+          exit "$missing"
 
       - name: Create and push tag
         run: |
@@ -203,12 +355,10 @@ jobs:
             --title "${{ needs.version.outputs.tag }}" \
             --generate-notes
 
-      - name: Download all artifacts
-        uses: actions/download-artifact@v7
-
       - name: Upload release assets
         run: |
           TAG="${{ needs.version.outputs.tag }}"
+          shopt -s nullglob
           for suffix in qt65; do
             # Windows Installer
             mv "NotepadAI-Windows-Installer-${suffix}"/NotepadAI*.exe \
@@ -226,8 +376,12 @@ jobs:
                "NotepadAI-${TAG}-${suffix}-x86_64.AppImage"
             gh release upload "$TAG" "NotepadAI-${TAG}-${suffix}-x86_64.AppImage"
 
-            # macOS dmg
-            mv "NotepadAI-macOS-${suffix}"/NotepadAI*.dmg \
-               "NotepadAI-${TAG}-${suffix}.dmg"
-            gh release upload "$TAG" "NotepadAI-${TAG}-${suffix}.dmg"
+            # macOS dmg (absent when the macOS runner was never acquired)
+            dmg=("NotepadAI-macOS-${suffix}"/NotepadAI*.dmg)
+            if [ ${#dmg[@]} -gt 0 ]; then
+              mv "${dmg[@]}" "NotepadAI-${TAG}-${suffix}.dmg"
+              gh release upload "$TAG" "NotepadAI-${TAG}-${suffix}.dmg"
+            else
+              echo "No macOS dmg for ${suffix}; skipping."
+            fi
           done
