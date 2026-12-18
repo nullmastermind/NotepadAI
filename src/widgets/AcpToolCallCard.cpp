@@ -1212,6 +1212,8 @@ QString AcpToolCallCard::statusGlyph() const
     // handed off; the work is still running, so show that instead of a check.
     if (m_backgroundRunning)
         return QStringLiteral("📡");
+    if (m_status == QLatin1String("pending") && m_name == QLatin1String("ask_question"))
+        return QStringLiteral("⏳");
     const QString ui = AcpProtocol::toolCallStatusForUi(m_status);
     if (ui == QLatin1String("completed")) return QStringLiteral("✓");
     if (ui == QLatin1String("failed"))    return QStringLiteral("✗");
@@ -1276,6 +1278,9 @@ QString AcpToolCallCard::enrichedTitle(const AcpProtocol::AcpToolCall &tc)
     // Antigravity names calls "Run <tool>" / "File <path>" / the command line:
     // build the title from what the call did, like an untitled call.
     const bool agyPlaceholder = AcpProtocol::isAntigravityPlaceholderTitle(tc.name, tc.title, tc.kind);
+    if (!agyPlaceholder && AcpProtocol::isAntigravityFormattedTitle(tc.name, tc.title)) {
+        return tc.title;
+    }
 
     // Agents that report the wire tool name plus a refined title (claude-agent-acp
     // sends a placeholder like "Terminal"/"Find" first, then "echo hi", "Read a.txt")
@@ -1306,6 +1311,11 @@ QString AcpToolCallCard::enrichedTitle(const AcpProtocol::AcpToolCall &tc)
     // Agent call's: titled like one.
     if (agyPlaceholder && AcpProtocol::isSubagentToolInput(tc.rawInput))
         t = QStringLiteral("Agent");
+    if (tc.name == QLatin1String("run_workflow") && (agyPlaceholder || tc.title.isEmpty())) {
+        const QString desc = firstLine(tc.rawInput.value(QLatin1String("description")).toString());
+        if (!desc.isEmpty())
+            return QStringLiteral("Workflow: %1").arg(desc);
+    }
     const QString tLower = t.toLower();
     const QJsonObject args = tc.rawInput.value(QStringLiteral("arguments")).toObject();
 
@@ -1847,12 +1857,80 @@ void AcpToolCallCard::flushBodyRender()
     rerenderBody();
 }
 
+QString AcpToolCallCard::renderDiffBlocksHtml(const QJsonArray &content,
+                                              const QPalette &pal,
+                                              const QFont &font)
+{
+    bool anyDiff = false;
+    for (const auto &v : content) {
+        if (v.isObject()
+            && v.toObject().value(QStringLiteral("type")).toString() == QLatin1String("diff")) {
+            anyDiff = true;
+            break;
+        }
+    }
+    if (!anyDiff)
+        return {};
+    const DiffPalette dpal{
+        pal.color(QPalette::Text).name(),
+        pal.color(QPalette::PlaceholderText).name(),
+        pal.color(QPalette::Mid).name(),
+        pal.color(QPalette::AlternateBase).name(),
+        font.family().isEmpty() ? QString() : fontCssDecl(font),
+    };
+    QString html;
+    for (const auto &v : content) {
+        if (!v.isObject())
+            continue;
+        const QJsonObject obj = v.toObject();
+        if (obj.value(QStringLiteral("type")).toString() == QLatin1String("diff"))
+            html += renderDiffBlock(obj, dpal);
+    }
+    return html;
+}
+
 void AcpToolCallCard::rerenderBody()
 {
     if (!m_body) return;
     m_bodyDirty = false;
 
-    if (hasDiffContent()) {
+    auto renderResourceLinkHtml = [](const QJsonObject &obj, const DiffPalette &dpal) -> QString {
+        const QString uri = obj.value(QStringLiteral("uri")).toString();
+        QString label = obj.value(QStringLiteral("title")).toString();
+        if (label.isEmpty())
+            label = obj.value(QStringLiteral("name")).toString();
+        if (label.isEmpty())
+            label = uri;
+        if (uri.isEmpty()) {
+            return label.isEmpty()
+                ? QString()
+                : QStringLiteral("<p style=\"color: %1; margin: 0 0 4px 0;\">%2</p>")
+                      .arg(dpal.text, label.toHtmlEscaped());
+        }
+        return QStringLiteral("<p style=\"margin: 0 0 4px 0;\"><a href=\"%1\">%2</a></p>")
+            .arg(uri.toHtmlEscaped(), label.toHtmlEscaped());
+    };
+
+    auto hasHtmlBlock = [&]() -> bool {
+        if (m_markdownBody)
+            return false;
+        for (const auto &v : m_content) {
+            if (!v.isObject()) continue;
+            const QJsonObject obj = v.toObject();
+            const QString type = obj.value(QStringLiteral("type")).toString();
+            if (type == QLatin1String("diff") || type == QLatin1String("resource_link"))
+                return true;
+            if (type == QLatin1String("content")) {
+                const QString innerType = obj.value(QStringLiteral("content")).toObject()
+                                              .value(QStringLiteral("type")).toString();
+                if (innerType == QLatin1String("resource_link"))
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    if (hasDiffContent() || hasHtmlBlock()) {
         // Resolve palette colors to hex strings — QTextDocument's CSS subset
         // does not honour palette(...) so leaving them symbolic would render
         // black ink on dark themes.
@@ -1864,7 +1942,7 @@ void AcpToolCallCard::rerenderBody()
             pal.color(QPalette::AlternateBase).name(),
             m_chatFontSet ? fontCssDecl(m_chatFont) : QString(),
         };
-        // HTML mode: mix text + image + diff blocks into one document.
+        // HTML mode: mix text + image + audio + resource_link + resource + diff blocks into one document.
         QString html;
         bool decodedSomething = false;
         // Font declaration for <pre> code blocks: chat font if set, else the
@@ -1872,6 +1950,20 @@ void AcpToolCallCard::rerenderBody()
         const QString codeCss = dpal.fontCss.isEmpty()
             ? QStringLiteral("font-family: Consolas, monospace;")
             : dpal.fontCss;
+        auto appendEmbeddedResourceHtml = [&](const QJsonObject &obj) {
+            const QJsonObject res = obj.value(QStringLiteral("resource")).toObject();
+            const QString t = res.value(QStringLiteral("text")).toString();
+            const QString uri = res.value(QStringLiteral("uri")).toString();
+            if (!t.isEmpty()) {
+                html += QStringLiteral("<pre style=\"%1 color: %2; white-space: pre-wrap; margin: 0 0 4px 0;\">%3</pre>")
+                            .arg(codeCss, dpal.text, t.toHtmlEscaped());
+                decodedSomething = true;
+            } else if (!uri.isEmpty()) {
+                html += QStringLiteral("<p style=\"margin: 0 0 4px 0;\"><a href=\"%1\">%1</a></p>")
+                            .arg(uri.toHtmlEscaped());
+                decodedSomething = true;
+            }
+        };
         for (const auto &v : m_content) {
             if (!v.isObject()) continue;
             const QJsonObject obj = v.toObject();
@@ -1891,6 +1983,18 @@ void AcpToolCallCard::rerenderBody()
                 html += QStringLiteral("<p style=\"color: %1; margin: 0 0 4px 0;\">[image]</p>")
                             .arg(dpal.dim);
                 decodedSomething = true;
+            } else if (type == QLatin1String("audio")) {
+                html += QStringLiteral("<p style=\"color: %1; margin: 0 0 4px 0;\">[audio]</p>")
+                            .arg(dpal.dim);
+                decodedSomething = true;
+            } else if (type == QLatin1String("resource_link")) {
+                const QString linkHtml = renderResourceLinkHtml(obj, dpal);
+                if (!linkHtml.isEmpty()) {
+                    html += linkHtml;
+                    decodedSomething = true;
+                }
+            } else if (type == QLatin1String("resource")) {
+                appendEmbeddedResourceHtml(obj);
             } else if (type == QLatin1String("diff")) {
                 html += renderDiffBlock(obj, dpal);
                 decodedSomething = true;
@@ -1899,7 +2003,7 @@ void AcpToolCallCard::rerenderBody()
                 // text block by AcpSessionModel; don't JSON-dump the stub.
                 decodedSomething = true;
             } else if (type == QLatin1String("content")) {
-                // Wrapped content block — agent nests {type:text|image, ...}
+                // Wrapped content block — agent nests {type:text|image|resource_link|resource|audio, ...}
                 // under a `content` field. Surface the inner payload only,
                 // stripping the tool_use_error sentinel / fence noise.
                 const QJsonObject inner = obj.value(QStringLiteral("content")).toObject();
@@ -1920,6 +2024,18 @@ void AcpToolCallCard::rerenderBody()
                     html += QStringLiteral("<p style=\"color: %1; margin: 0 0 4px 0;\">[image]</p>")
                                 .arg(dpal.dim);
                     decodedSomething = true;
+                } else if (innerType == QLatin1String("audio")) {
+                    html += QStringLiteral("<p style=\"color: %1; margin: 0 0 4px 0;\">[audio]</p>")
+                                .arg(dpal.dim);
+                    decodedSomething = true;
+                } else if (innerType == QLatin1String("resource_link")) {
+                    const QString linkHtml = renderResourceLinkHtml(inner, dpal);
+                    if (!linkHtml.isEmpty()) {
+                        html += linkHtml;
+                        decodedSomething = true;
+                    }
+                } else if (innerType == QLatin1String("resource")) {
+                    appendEmbeddedResourceHtml(inner);
                 }
             }
         }
@@ -1942,7 +2058,7 @@ void AcpToolCallCard::rerenderBody()
         return;
     }
 
-    // Plain-text mode (no diff in this card).
+    // Plain-text mode (no diff or rich link in this card).
     QString text;
     bool decodedSomething = false;
     for (const auto &v : m_content) {
@@ -1959,6 +2075,16 @@ void AcpToolCallCard::rerenderBody()
         } else if (type == QLatin1String("image")) {
             text += QStringLiteral("[image]\n");
             decodedSomething = true;
+        } else if (type == QLatin1String("audio")) {
+            text += QStringLiteral("[audio]\n");
+            decodedSomething = true;
+        } else if (type == QLatin1String("resource_link") || type == QLatin1String("resource")) {
+            const QString chunk = AcpProtocol::contentBlockToChunkText(obj);
+            if (!chunk.isEmpty()) {
+                text += chunk;
+                text += QLatin1Char('\n');
+                decodedSomething = true;
+            }
         } else if (type == QLatin1String("terminal")) {
             decodedSomething = true;
         } else if (type == QLatin1String("content")) {
@@ -1974,6 +2100,16 @@ void AcpToolCallCard::rerenderBody()
             } else if (innerType == QLatin1String("image")) {
                 text += QStringLiteral("[image]\n");
                 decodedSomething = true;
+            } else if (innerType == QLatin1String("audio")) {
+                text += QStringLiteral("[audio]\n");
+                decodedSomething = true;
+            } else if (innerType == QLatin1String("resource_link") || innerType == QLatin1String("resource")) {
+                const QString chunk = AcpProtocol::contentBlockToChunkText(inner);
+                if (!chunk.isEmpty()) {
+                    text += chunk;
+                    text += QLatin1Char('\n');
+                    decodedSomething = true;
+                }
             }
         }
     }

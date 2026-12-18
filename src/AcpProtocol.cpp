@@ -52,15 +52,88 @@ AcpCapabilities parseAgentCapabilities(const QJsonObject &initializeResult)
     out.sessionResume = sessionCaps.value(QStringLiteral("resume")).isObject();
     out.sessionList = sessionCaps.value(QStringLiteral("list")).isObject();
     out.sessionClose = sessionCaps.value(QStringLiteral("close")).isObject();
-    out.antigravitySystemPromptAppend = caps.value(QStringLiteral("_meta"))
-                                            .toObject()
-                                            .value(QStringLiteral("antigravity"))
-                                            .toObject()
-                                            .value(QStringLiteral("systemPrompt"))
+    const QJsonObject agyMeta = caps.value(QStringLiteral("_meta"))
+                                    .toObject()
+                                    .value(QStringLiteral("antigravity"))
+                                    .toObject();
+    out.antigravitySystemPromptAppend = agyMeta.value(QStringLiteral("systemPrompt"))
                                             .toObject()
                                             .value(QStringLiteral("append"))
                                             .toBool();
+    out.antigravityTier = agyMeta.value(QStringLiteral("tier")).toBool();
+    out.antigravityAutoReview = agyMeta.value(QStringLiteral("autoReview")).toBool();
+    out.authLogout = caps.value(QStringLiteral("auth"))
+                         .toObject()
+                         .value(QStringLiteral("logout"))
+                         .isObject();
     return out;
+}
+
+QList<AcpAuthMethod> parseAuthMethods(const QJsonObject &initializeResult)
+{
+    QList<AcpAuthMethod> out;
+    const QJsonArray arr = initializeResult.value(QStringLiteral("authMethods")).toArray();
+    out.reserve(arr.size());
+    for (const auto &v : arr) {
+        if (!v.isObject())
+            continue;
+        const QJsonObject o = v.toObject();
+        AcpAuthMethod m;
+        m.id = o.value(QStringLiteral("id")).toString();
+        if (m.id.isEmpty())
+            continue;
+        m.name = o.value(QStringLiteral("name")).toString();
+        m.description = o.value(QStringLiteral("description")).toString();
+        m.type = o.value(QStringLiteral("type")).toString();
+        for (const auto &av : o.value(QStringLiteral("args")).toArray()) {
+            const QString s = av.toString();
+            if (!s.isEmpty())
+                m.args.append(s);
+        }
+        out.append(std::move(m));
+    }
+    return out;
+}
+
+std::optional<AcpUsage> antigravityTurnUsage(const QJsonObject &meta)
+{
+    const QJsonValue tuVal = meta.value(QLatin1String("antigravity"))
+                                 .toObject()
+                                 .value(QLatin1String("turnUsage"));
+    if (!tuVal.isObject())
+        return std::nullopt;
+    const QJsonObject tu = tuVal.toObject();
+    AcpUsage u;
+    bool any = false;
+    auto readOpt = [&](QLatin1String key, std::optional<int> &dst) {
+        const QJsonValue v = tu.value(key);
+        if (v.isDouble()) {
+            dst = v.toInt();
+            any = true;
+        }
+    };
+    readOpt(QLatin1String("inputTokens"), u.inputTokens);
+    readOpt(QLatin1String("outputTokens"), u.outputTokens);
+    readOpt(QLatin1String("cachedReadTokens"), u.cachedReadTokens);
+    readOpt(QLatin1String("cachedWriteTokens"), u.cachedWriteTokens);
+    readOpt(QLatin1String("thoughtTokens"), u.thoughtTokens);
+    readOpt(QLatin1String("totalTokens"), u.totalTokens);
+    return any ? std::optional<AcpUsage>(u) : std::nullopt;
+}
+
+std::optional<AcpTierInfo> antigravityTierInfo(const QJsonObject &meta)
+{
+    const QJsonValue tierVal = meta.value(QLatin1String("antigravity"))
+                                   .toObject()
+                                   .value(QLatin1String("tier"));
+    if (!tierVal.isObject())
+        return std::nullopt;
+    const QJsonObject t = tierVal.toObject();
+    AcpTierInfo info;
+    info.id = t.value(QLatin1String("id")).toString();
+    info.name = t.value(QLatin1String("name")).toString();
+    info.upgradeUri = t.value(QLatin1String("upgradeUri")).toString();
+    return info.isEmpty() ? std::nullopt : std::optional<AcpTierInfo>(std::move(info));
 }
 
 QStringList acpExtractFrames(QByteArray &buffer)
@@ -285,8 +358,11 @@ AcpContentBlock contentBlockFromJson(const QJsonObject &obj)
 QString contentBlockToChunkText(const QJsonObject &content)
 {
     const QString type = content.value(QStringLiteral("type")).toString();
+    if (type.isEmpty() || type == QLatin1String("text")) {
+        return content.value(QStringLiteral("text")).toString();
+    }
     if (type == QLatin1String("resource_link")) {
-        QString uri = content.value(QStringLiteral("uri")).toString();
+        const QString uri = content.value(QStringLiteral("uri")).toString();
         QString label = content.value(QStringLiteral("name")).toString();
         if (label.isEmpty()) {
             label = content.value(QStringLiteral("title")).toString();
@@ -298,6 +374,24 @@ QString contentBlockToChunkText(const QJsonObject &content)
             return uri;
         }
         return QLatin1Char('[') + label + QLatin1String("](") + uri + QLatin1Char(')');
+    }
+    if (type == QLatin1String("resource")) {
+        const QJsonObject res = content.value(QStringLiteral("resource")).toObject();
+        const QString text = res.value(QStringLiteral("text")).toString();
+        if (!text.isEmpty()) {
+            return text;
+        }
+        const QString uri = res.value(QStringLiteral("uri")).toString();
+        if (!uri.isEmpty()) {
+            return QLatin1Char('[') + uri + QLatin1String("](") + uri + QLatin1Char(')');
+        }
+        return {};
+    }
+    if (type == QLatin1String("image")) {
+        return QStringLiteral("[image]");
+    }
+    if (type == QLatin1String("audio")) {
+        return QStringLiteral("[audio]");
     }
     return content.value(QStringLiteral("text")).toString();
 }
@@ -754,7 +848,7 @@ QJsonObject clientCapabilitiesMeta()
     return meta;
 }
 
-QJsonObject antigravitySessionMeta(bool questionForms)
+QJsonObject antigravitySessionMeta(bool questionForms, const QStringList &eagerMcpServers)
 {
     QString text = QStringLiteral(
         "This client cannot show the ask_question tool: never call ask_question. When you need "
@@ -769,6 +863,9 @@ QJsonObject antigravitySessionMeta(bool questionForms)
     systemPrompt.insert(QStringLiteral("append"), text);
     QJsonObject antigravity;
     antigravity.insert(QStringLiteral("systemPrompt"), systemPrompt);
+    if (!eagerMcpServers.isEmpty()) {
+        antigravity.insert(QStringLiteral("eagerMcpServers"), QJsonArray::fromStringList(eagerMcpServers));
+    }
     QJsonObject meta;
     meta.insert(QStringLiteral("antigravity"), antigravity);
     return meta;
@@ -887,13 +984,34 @@ void moveStringKey(QJsonObject &obj, QLatin1String from, QLatin1String to)
 
 void normalizeAntigravityToolInput(QJsonObject &rawInput)
 {
-    // PascalCase keys are agy's; every key below is checked before any copy.
+    // PascalCase / camelCase keys are agy's; every key below is checked before any copy.
     moveStringKey(rawInput, QLatin1String("CommandLine"), QLatin1String("command"));
+    moveStringKey(rawInput, QLatin1String("commandLine"), QLatin1String("command"));
     if (rawInput.value(QLatin1String("Prompt")).isString()
         && (rawInput.contains(QLatin1String("Role")) || rawInput.contains(QLatin1String("TypeName")))) {
         moveStringKey(rawInput, QLatin1String("Prompt"), QLatin1String("prompt"));
         moveStringKey(rawInput, QLatin1String("Role"), QLatin1String("description"));
         moveStringKey(rawInput, QLatin1String("TypeName"), QLatin1String("subagent_type"));
+    }
+    moveStringKey(rawInput, QLatin1String("Content"), QLatin1String("content"));
+    moveStringKey(rawInput, QLatin1String("Description"), QLatin1String("description"));
+    moveStringKey(rawInput, QLatin1String("Query"), QLatin1String("query"));
+    moveStringKey(rawInput, QLatin1String("Url"), QLatin1String("url"));
+    moveStringKey(rawInput, QLatin1String("Pattern"), QLatin1String("pattern"));
+    if (rawInput.value(QLatin1String("path")).toString().isEmpty()
+        && rawInput.value(QLatin1String("file_path")).toString().isEmpty()) {
+        for (const QLatin1String key : {QLatin1String("Path"), QLatin1String("targetFile"),
+                                        QLatin1String("target_file"), QLatin1String("absolutePath"),
+                                        QLatin1String("absolute_path")}) {
+            const auto it = rawInput.find(key);
+            if (it != rawInput.end() && it->isString()) {
+                const QString fixed = stripUriDriveSlash(it->toString());
+                rawInput.erase(it);
+                if (!fixed.isEmpty())
+                    rawInput.insert(QStringLiteral("path"), fixed);
+                break;
+            }
+        }
     }
 }
 
@@ -908,7 +1026,31 @@ bool isAntigravityPlaceholderTitle(const QString &name, const QString &title, co
     if (name == QLatin1String("run_command"))
         return true;
     return (kind == QLatin1String("read") || kind == QLatin1String("edit"))
-        && title.startsWith(QLatin1String("File "));
+        && (title == QLatin1String("File") || title.startsWith(QLatin1String("File ")));
+}
+
+bool isAntigravityFormattedTitle(const QString &name, const QString &title)
+{
+    // Only applies to snake_case built-in tool names (agy's convention) so
+    // PascalCase adapters (Claude Code's Read/Grep/Bash) keep their own prefixes.
+    if (name.isEmpty() || title.isEmpty() || !name.contains(QLatin1Char('_')))
+        return false;
+    return title.startsWith(QLatin1String("Directory "))
+        || title.startsWith(QLatin1String("Grep "))
+        || title.startsWith(QLatin1String("Files named "))
+        || title.startsWith(QLatin1String("URL "))
+        || title.startsWith(QLatin1String("Test "))
+        || title.startsWith(QLatin1String("Build "))
+        || title.startsWith(QLatin1String("Permit "))
+        || title.startsWith(QLatin1String("Send "))
+        || title == QLatin1String("Waiting for command completion")
+        || title.startsWith(QLatin1String("Notebook "))
+        || title.startsWith(QLatin1String("Note "))
+        || title.startsWith(QLatin1String("Knowledge "))
+        || title.startsWith(QLatin1String("Resource "))
+        || title.endsWith(QLatin1String(" on Web"))
+        || title.endsWith(QLatin1String(" on Code Search"))
+        || title.endsWith(QLatin1String(" on Moma"));
 }
 
 std::optional<QList<AcpPlanEntry>> antigravityPlanFromToolCall(const QString &name,
@@ -1201,6 +1343,14 @@ QJsonObject permissionRequestToJson(const AcpPermissionRequest &req)
     obj.insert(QStringLiteral("options"), opts);
     if (req.autoReview)
         obj.insert(QStringLiteral("autoReview"), autoReviewToJson(*req.autoReview));
+    if (!req.content.isEmpty())
+        obj.insert(QStringLiteral("content"), req.content);
+    if (!req.toolName.isEmpty())
+        obj.insert(QStringLiteral("toolName"), req.toolName);
+    if (!req.toolKind.isEmpty())
+        obj.insert(QStringLiteral("toolKind"), req.toolKind);
+    if (!req.rawInput.isEmpty())
+        obj.insert(QStringLiteral("rawInput"), req.rawInput);
     return obj;
 }
 
@@ -1218,6 +1368,12 @@ AcpPermissionRequest permissionRequestFromJson(const QJsonObject &obj)
     }
     if (const QJsonValue review = obj.value(QStringLiteral("autoReview")); review.isObject())
         r.autoReview = autoReviewFromJson(review.toObject());
+    if (const QJsonValue c = obj.value(QStringLiteral("content")); c.isArray())
+        r.content = c.toArray();
+    r.toolName = obj.value(QStringLiteral("toolName")).toString();
+    r.toolKind = obj.value(QStringLiteral("toolKind")).toString();
+    if (const QJsonValue ri = obj.value(QStringLiteral("rawInput")); ri.isObject())
+        r.rawInput = ri.toObject();
     return r;
 }
 

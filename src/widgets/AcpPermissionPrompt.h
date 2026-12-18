@@ -27,6 +27,7 @@
 #include <QHash>
 
 class QPushButton;
+class QTextBrowser;
 
 class AcpPermissionPrompt : public QFrame
 {
@@ -46,10 +47,18 @@ signals:
                     const QString &outcome,
                     const QString &optionId);
 
+protected:
+    void resizeEvent(QResizeEvent *event) override;
+    void changeEvent(QEvent *event) override;
+
 private:
+    void renderDiffPreview();
+    void refitDiffPreview();
+
     QString m_requestId;
     AcpProtocol::AcpPermissionRequest m_request;
     QHash<QString, QPushButton *> m_buttons; // by option id and by kind
+    QTextBrowser *m_diffPreview = nullptr;
 };
 
 #endif // ACP_PERMISSION_PROMPT_H

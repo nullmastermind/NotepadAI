@@ -69,6 +69,12 @@ public:
 
     // Header title for any tool call ("Command: ls", "Agent Explore: …").
     static QString enrichedTitle(const AcpProtocol::AcpToolCall &tc);
+    // Render all `type: "diff"` blocks in `content` as palette-aware HTML
+    // (shared with AcpPermissionPrompt so file-edit approval prompts show the
+    // exact same diff preview). Empty string when `content` has no diff blocks.
+    static QString renderDiffBlocksHtml(const QJsonArray &content,
+                                        const QPalette &palette,
+                                        const QFont &font = QFont());
 
     // Agent/Task cards: the calls their subagent made nest inside, never in
     // the transcript. Collapsed, the card shows how many there are and, while

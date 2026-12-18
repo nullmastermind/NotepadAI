@@ -22,6 +22,8 @@ private slots:
     void error_level_at_or_above_100_percent();
     void label_only_when_no_max();
     void label_includes_cost_when_present();
+    void percent_label_hides_when_usage_cleared();
+    void tooltip_includes_turn_breakdown();
 
 private:
     template<typename T>
@@ -121,6 +123,47 @@ void TestAcpUsageIndicator::label_includes_cost_when_present()
     auto *label = w.findChild<QLabel *>();
     QVERIFY(label);
     QCOMPARE(label->text(), QStringLiteral("44.0k (0.3usd)"));
+}
+
+void TestAcpUsageIndicator::percent_label_hides_when_usage_cleared()
+{
+    AcpUsageIndicator w;
+    AcpProtocol::AcpUsage usage;
+    usage.totalTokens = 50000;
+    usage.maxTokens = 100000;
+    w.setUsage(usage);
+
+    const auto labels = w.findChildren<QLabel *>();
+    QCOMPARE(labels.size(), 2);
+    QVERIFY(!labels.at(0)->isHidden());
+    QVERIFY(!labels.at(1)->isHidden());
+
+    w.setUsage(std::nullopt);
+    QVERIFY(labels.at(0)->isHidden());
+    QVERIFY(labels.at(1)->isHidden());
+    QVERIFY(w.toolTip().isEmpty());
+}
+
+void TestAcpUsageIndicator::tooltip_includes_turn_breakdown()
+{
+    AcpUsageIndicator w;
+    AcpProtocol::AcpUsage usage;
+    usage.totalTokens = 50000;
+    usage.maxTokens = 100000;
+    usage.inputTokens = 12000;
+    usage.outputTokens = 450;
+    usage.cachedReadTokens = 8000;
+    usage.cachedWriteTokens = 200;
+    usage.thoughtTokens = 300;
+    w.setUsage(usage);
+
+    const QString tip = w.toolTip();
+    QVERIFY(tip.contains(QStringLiteral("50%")));
+    QVERIFY(tip.contains(QStringLiteral("Input:")));
+    QVERIFY(tip.contains(QStringLiteral("Output:")));
+    QVERIFY(tip.contains(QStringLiteral("Cached read:")));
+    QVERIFY(tip.contains(QStringLiteral("Cached write:")));
+    QVERIFY(tip.contains(QStringLiteral("Thought:")));
 }
 
 QTEST_MAIN(TestAcpUsageIndicator)

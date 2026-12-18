@@ -36,7 +36,8 @@ bool isScheduleTool(const QString &tool)
     return tool == QLatin1String("ScheduleWakeup") || tool == QLatin1String("CronCreate")
         || tool == QLatin1String("CronDelete") || tool == QLatin1String("CronList")
         || tool == QLatin1String("Monitor") || tool == QLatin1String("TaskStop")
-        || tool == QLatin1String("KillShell");
+        || tool == QLatin1String("KillShell")
+        || tool == QLatin1String("schedule") || tool == QLatin1String("manage_task");
 }
 
 QString toolNameOf(const QJsonObject &update)
@@ -54,6 +55,11 @@ QString outputTextOf(const QJsonObject &update)
     const QJsonValue raw = update.value(QStringLiteral("rawOutput"));
     if (raw.isString())
         return raw.toString();
+    if (raw.isObject()) {
+        const QString out = raw.toObject().value(QStringLiteral("output")).toString();
+        if (!out.isEmpty())
+            return out;
+    }
     const QJsonArray content = update.value(QStringLiteral("content")).toArray();
     if (!content.isEmpty())
         return content.first().toObject().value(QStringLiteral("content")).toObject()
@@ -235,6 +241,72 @@ bool ScheduledJobTracker::commit(const QString &toolCallId, const PendingCall &c
                                     [&live](const AcpScheduledJob &j) {
                                         return j.kind == AcpScheduledJob::Kind::Cron && !live.contains(j.id);
                                     }),
+                     m_jobs.end());
+        return m_jobs.size() != before;
+    }
+
+    // Antigravity (`agy acp`): `schedule` tool creates a one-shot timer
+    // (`DurationSeconds`) or recurring cron (`CronExpression`), and
+    // `manage_task` (`Action: "kill"`, `TaskId`) cancels it.
+    if (call.tool == QLatin1String("schedule")) {
+        const QString agyPrompt = call.input.value(QStringLiteral("Prompt")).toString();
+        QString taskId;
+        if (!call.output.isEmpty()) {
+            static const QRegularExpression agyIdRe(
+                QStringLiteral("(?:TaskId|task_id|task|job|id)[:\\s=#]+([A-Za-z0-9_-]{4,})"),
+                QRegularExpression::CaseInsensitiveOption);
+            taskId = agyIdRe.match(call.output).captured(1);
+        }
+        if (taskId.isEmpty())
+            taskId = toolCallId;
+
+        const QString cronExpr = call.input.value(QStringLiteral("CronExpression")).toString().trimmed();
+        if (!cronExpr.isEmpty()) {
+            const int maxIter = call.input.value(QStringLiteral("MaxIterations")).toInt(0);
+            const bool recurring = maxIter != 1;
+            AcpScheduledJob job;
+            job.kind = AcpScheduledJob::Kind::Cron;
+            job.id = taskId;
+            job.prompt = agyPrompt;
+            job.cron = cronExpr;
+            job.recurring = recurring;
+            job.expiresAtMs = nowMs + kRecurringLifetimeMs;
+            if (!recurring && m_nextFire) {
+                const qint64 next = m_nextFire(cronExpr, nowMs);
+                if (next > 0)
+                    job.expiresAtMs = next + kWakeGraceMs;
+            }
+            removeJob(AcpScheduledJob::Kind::Cron, taskId);
+            m_jobs.append(job);
+            return true;
+        }
+
+        const double durSec = call.input.value(QStringLiteral("DurationSeconds")).toDouble(0);
+        if (durSec > 0) {
+            const qint64 fireAt = nowMs + static_cast<qint64>(durSec * 1000.0);
+            AcpScheduledJob job;
+            job.kind = AcpScheduledJob::Kind::Wake;
+            job.id = taskId;
+            job.prompt = agyPrompt;
+            job.fireAtMs = fireAt;
+            job.expiresAtMs = fireAt + kWakeGraceMs;
+            removeJob(AcpScheduledJob::Kind::Wake, taskId);
+            m_jobs.append(job);
+            return true;
+        }
+        return false;
+    }
+
+    if (call.tool == QLatin1String("manage_task")) {
+        const QString action = call.input.value(QStringLiteral("Action")).toString();
+        if (action.compare(QLatin1String("kill"), Qt::CaseInsensitive) != 0)
+            return false;
+        const QString taskId = call.input.value(QStringLiteral("TaskId")).toString();
+        if (taskId.isEmpty())
+            return false;
+        const qsizetype before = m_jobs.size();
+        m_jobs.erase(std::remove_if(m_jobs.begin(), m_jobs.end(),
+                                    [&taskId](const AcpScheduledJob &j) { return j.id == taskId; }),
                      m_jobs.end());
         return m_jobs.size() != before;
     }

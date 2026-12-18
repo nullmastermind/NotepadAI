@@ -117,6 +117,11 @@ public:
     QString sessionId() const { return m_sessionId; }
     AcpProtocol::AcpAgentInfo agentInfo() const { return m_agentInfo; }
     AcpProtocol::AcpCapabilities capabilities() const { return m_capabilities; }
+    QList<AcpProtocol::AcpAuthMethod> authMethods() const { return m_authMethods; }
+    // First advertised auth method invocable via JSON-RPC `authenticate`
+    // (e.g. agy's `oauth-personal`), or nullopt when none.
+    std::optional<AcpProtocol::AcpAuthMethod> preferredRpcAuthMethod() const;
+    std::optional<AcpProtocol::AcpTierInfo> tierInfo() const { return m_tierInfo; }
     AcpAgentDefinition definition() const { return m_agent; }
     QString workingDirectory() const { return m_workingDir; }
     remote::ExecutionContext *executionContext() const { return m_execContext; }
@@ -196,6 +201,9 @@ public:
     bool agentWorkPending() const;
     // A permission request the user has not answered yet.
     bool hasPendingPermissions() const { return !m_pendingPermissions.isEmpty(); }
+    // A call since the last prompt whose last status is `pending` (agy's
+    // ask_question waiting for the user's next prompt after end_turn).
+    bool questionAwaitsAnswer() const;
     void setBackgroundWakeGraceMsForTest(int ms) { m_bgWakeGraceMs = ms; }
     void setWakeIdleEndDelayMsForTest(int ms) { m_wakeIdleEndDelayMs = ms; }
     // Catch-up (AcpCatchUp): polling session/list for a turn no stream showed.
@@ -221,6 +229,12 @@ public slots:
     void setMode(const QString &id);
     void setModel(const QString &id);
     void setConfigOption(const QString &id, const QJsonValue &value);
+    // ACP `authenticate {methodId}`: runs agent-managed sign-in (e.g. agy's
+    // browser OAuth via `oauth-personal`) and automatically resumes session
+    // setup when no session is open yet.
+    void authenticate(const QString &methodId);
+    // ACP `logout`: signs out when `capabilities().authLogout` is true.
+    void logout();
 
     // User-facing reply to an inbound permission request.
     // `outcome` is "selected" or "cancelled".
@@ -279,6 +293,12 @@ signals:
 
     void requestFailed(const QString &message);
     void errorOccurred(AcpErrorClassifier::AcpErrorKind kind, const QString &friendly);
+    // PromptResult returned a non-normal stopReason (`max_tokens`,
+    // `max_turn_requests`, `refusal`).
+    void turnStoppedAbnormally(const QString &stopReason);
+    // Outcome of authenticate() / logout() RPC calls.
+    void authenticationFinished(bool ok, const QString &error);
+    void logoutFinished(bool ok, const QString &error);
     // The session set with setResumeSessionId() could not be resumed.
     void resumeFailed(const QString &reason);
     void debugLogAppended(const QString &line);
@@ -436,6 +456,8 @@ private:
     QString m_cannotResumeReason;
     AcpProtocol::AcpAgentInfo m_agentInfo;
     AcpProtocol::AcpCapabilities m_capabilities;
+    QList<AcpProtocol::AcpAuthMethod> m_authMethods;
+    std::optional<AcpProtocol::AcpTierInfo> m_tierInfo;
     QList<AcpProtocol::AcpCommandInfo> m_availableCommands;
     QList<AcpProtocol::AcpModeInfo> m_modes;
     QString m_currentMode;
@@ -488,9 +510,6 @@ private:
     // Left-running calls count as background work only while a catch-up
     // watches them: nothing else would ever report their end.
     bool watchesLeftRunning() const { return m_catchUp.armed && !m_leftRunning.isEmpty(); }
-    // A call since the last prompt whose last status is `pending`: agy's
-    // ask_question waiting for the user's next prompt. No catch-up loads then.
-    bool questionAwaitsAnswer() const;
     void noteWakeReplyArrived(const QJsonObject &update);
     void clearWakeReplyDue();
     QVector<AcpProtocol::AcpBackgroundTask> m_liveAsyncTasks; // spawn order; a handful at most

@@ -17,12 +17,47 @@
  */
 
 #include "AcpPermissionPrompt.h"
+#include "AcpToolCallCard.h"
 
+#include <QAbstractTextDocumentLayout>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QSet>
+#include <QTextBrowser>
+#include <QTextDocument>
+#include <QTimer>
 #include <QVBoxLayout>
+
+#include <cmath>
+
+namespace {
+constexpr int kMaxDiffPreviewHeightPx = 240;
+
+QString resolvePermissionTitle(const AcpProtocol::AcpPermissionRequest &request)
+{
+    if (!request.toolName.isEmpty() || !request.toolKind.isEmpty()) {
+        const bool placeholder = request.title.isEmpty()
+            || AcpProtocol::isAntigravityPlaceholderTitle(request.toolName, request.title, request.toolKind);
+        if (placeholder) {
+            AcpProtocol::AcpToolCall tc;
+            tc.name = request.toolName;
+            tc.kind = request.toolKind;
+            tc.title = request.title;
+            tc.content = request.content;
+            tc.rawInput = request.rawInput;
+            const QString enriched = AcpToolCallCard::enrichedTitle(tc);
+            if (!enriched.isEmpty())
+                return enriched;
+        } else if (AcpProtocol::isAntigravityFormattedTitle(request.toolName, request.title)) {
+            return request.title;
+        }
+    }
+    return request.title;
+}
+} // namespace
 
 AcpPermissionPrompt::AcpPermissionPrompt(const AcpProtocol::AcpPermissionRequest &request,
                                          QWidget *parent)
@@ -40,21 +75,43 @@ AcpPermissionPrompt::AcpPermissionPrompt(const AcpProtocol::AcpPermissionRequest
     outer->setContentsMargins(8, 6, 8, 6);
     outer->setSpacing(4);
 
-    auto *title = new QLabel(request.title.isEmpty()
+    const QString resolvedTitle = resolvePermissionTitle(request);
+    auto *title = new QLabel(resolvedTitle.isEmpty()
                                  ? tr("Agent requests permission")
-                                 : request.title,
+                                 : resolvedTitle,
                              this);
+    title->setObjectName(QStringLiteral("permissionTitle"));
     QFont tf = title->font();
     tf.setBold(true);
     title->setFont(tf);
     title->setWordWrap(true);
+    title->setTextInteractionFlags(Qt::TextSelectableByMouse);
     outer->addWidget(title);
 
     if (!request.description.isEmpty()) {
         auto *desc = new QLabel(request.description, this);
         desc->setWordWrap(true);
+        desc->setTextInteractionFlags(Qt::TextSelectableByMouse);
         desc->setStyleSheet(QStringLiteral("color: palette(placeholder-text);"));
         outer->addWidget(desc);
+    }
+
+    // Diff preview for file edits / writes (agy's permissionDiffContent).
+    const QString diffHtml = AcpToolCallCard::renderDiffBlocksHtml(request.content, palette());
+    if (!diffHtml.isEmpty()) {
+        m_diffPreview = new QTextBrowser(this);
+        m_diffPreview->setObjectName(QStringLiteral("permissionDiffPreview"));
+        m_diffPreview->setReadOnly(true);
+        m_diffPreview->setFrameShape(QFrame::NoFrame);
+        m_diffPreview->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        m_diffPreview->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        m_diffPreview->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        m_diffPreview->setStyleSheet(QStringLiteral("QTextBrowser { background: transparent; border: none; }"));
+        m_diffPreview->document()->setDocumentMargin(0);
+        m_diffPreview->setHtml(diffHtml);
+        outer->addWidget(m_diffPreview);
+        refitDiffPreview();
+        QTimer::singleShot(0, this, &AcpPermissionPrompt::refitDiffPreview);
     }
 
     // agy's Auto review handed this call to the user: say why.
@@ -62,6 +119,7 @@ AcpPermissionPrompt::AcpPermissionPrompt(const AcpProtocol::AcpPermissionRequest
         auto *why = new QLabel(AcpProtocol::autoReviewEscalationText(*request.autoReview), this);
         why->setObjectName(QStringLiteral("autoReviewReason"));
         why->setWordWrap(true);
+        why->setTextInteractionFlags(Qt::TextSelectableByMouse);
         why->setStyleSheet(QStringLiteral("color: palette(placeholder-text);"));
         outer->addWidget(why);
     }
@@ -107,4 +165,42 @@ bool AcpPermissionPrompt::choose(const QString &optionIdOrKind)
         return false;
     btn->click();
     return true;
+}
+
+void AcpPermissionPrompt::resizeEvent(QResizeEvent *event)
+{
+    QFrame::resizeEvent(event);
+    refitDiffPreview();
+}
+
+void AcpPermissionPrompt::changeEvent(QEvent *event)
+{
+    QFrame::changeEvent(event);
+    if (event && event->type() == QEvent::PaletteChange && m_diffPreview) {
+        renderDiffPreview();
+    }
+}
+
+void AcpPermissionPrompt::renderDiffPreview()
+{
+    if (!m_diffPreview)
+        return;
+    const QString html = AcpToolCallCard::renderDiffBlocksHtml(m_request.content, palette());
+    m_diffPreview->setHtml(html);
+    refitDiffPreview();
+}
+
+void AcpPermissionPrompt::refitDiffPreview()
+{
+    if (!m_diffPreview)
+        return;
+    int availW = contentsRect().width() - 16; // outer layout left+right margins (8+8)
+    if (availW < 64)
+        availW = 280;
+    QTextDocument *doc = m_diffPreview->document();
+    doc->setTextWidth(availW);
+    const int docH = static_cast<int>(std::ceil(doc->documentLayout()->documentSize().height())) + 4;
+    const bool capped = docH > kMaxDiffPreviewHeightPx;
+    m_diffPreview->setVerticalScrollBarPolicy(capped ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
+    m_diffPreview->setFixedHeight(qBound(24, docH, kMaxDiffPreviewHeightPx));
 }

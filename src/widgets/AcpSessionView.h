@@ -44,6 +44,7 @@
 #include "GrillMeFormWidget.h"
 
 class AcpAgentRegistry;
+class AcpBackgroundTasksStrip;
 class AcpConnection;
 class AcpImageAttachmentList;
 class AcpMessageWidget;
@@ -310,6 +311,9 @@ private slots:
     void onPermissionRequestClosed(const QString &requestId);
     void onRequestFailed(const QString &message);
     void onErrorOccurred(AcpErrorClassifier::AcpErrorKind kind, const QString &friendly);
+    void onTurnStoppedAbnormally(const QString &stopReason);
+    void onAuthenticationFinished(bool ok, const QString &error);
+    void onLogoutFinished(bool ok, const QString &error);
     // Session set up (new or resumed): sends a restored session's parked prompt.
     void onConnectionReady();
     void onResumeFailed(const QString &reason);
@@ -413,6 +417,7 @@ private:
     void updateImproveButtonState();
     void updateSendButton();
     void refreshQueueStrip();
+    void refreshBackgroundTasksStrip();
     void scheduleFlushQueuedPrompt();
     void flushQueuedPrompt();
     // Claude Code `/advisor`: the button is shown only while the agent advertises
@@ -442,6 +447,8 @@ private:
     // Emits waitingChanged when isWaitingForUser() differs from the last report.
     void refreshWaiting();
     void refreshSelectorTooltips();
+    void refreshAuthActions();
+    void offerSignInBanner(const QString &message, BannerKind kind);
     void restoreExpiredForm();
     // Scroll so the form's first question is at the top; stops following the stream.
     void scrollToFormTop(QWidget *form);
@@ -581,6 +588,7 @@ private:
     // Auto-approve, in the "More options" menu (vertical dots) after Advisor.
     QToolButton *m_moreBtn = nullptr;
     QAction *m_autoApproveAction = nullptr;
+    QAction *m_logoutAction = nullptr;
     // Session-local; never persisted. New views start unchecked.
     QCheckBox *m_newWorktreeCheck = nullptr;
 
@@ -596,6 +604,7 @@ private:
     QPlainTextEdit *m_input = nullptr;
     AcpPromptQueue m_promptQueue;
     AcpPromptQueueStrip *m_queueStrip = nullptr;
+    AcpBackgroundTasksStrip *m_backgroundTasksStrip = nullptr;
     bool m_flushQueuedScheduled = false;
     std::function<std::optional<IdlePrompt>()> m_idlePromptSupplier;
     std::function<QString(const QString &, const QString &)> m_wireDecorator;

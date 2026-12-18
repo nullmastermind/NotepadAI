@@ -140,6 +140,7 @@ private slots:
     void clear_dropsEverythingAndReportsChange();
     void expire_falseWhenNothingExpired();
     void nextExpiry_isEarliestAcrossJobs();
+    void agy_scheduleTimerAndCronAndManageTaskKill();
 };
 
 void TestAcpScheduledJobs::wakeup_trackedOnCompletion_withScheduledFor()
@@ -437,6 +438,58 @@ void TestAcpScheduledJobs::nextExpiry_isEarliestAcrossJobs()
     feedCron(t, kNow, QStringLiteral("aa"), true);
     feedWake(t, kNow, kNow + 90'000);
     QCOMPARE(t.nextExpiryMs(), kNow + 90'000 + ScheduledJobTracker::kWakeGraceMs);
+}
+
+void TestAcpScheduledJobs::agy_scheduleTimerAndCronAndManageTaskKill()
+{
+    ScheduledJobTracker t;
+    // agy one-shot timer via `schedule` with DurationSeconds.
+    t.apply(QJsonObject{{QStringLiteral("sessionUpdate"), QStringLiteral("tool_call")},
+                        {QStringLiteral("toolCallId"), QStringLiteral("agy_t1")},
+                        {QStringLiteral("name"), QStringLiteral("schedule")},
+                        {QStringLiteral("status"), QStringLiteral("in_progress")},
+                        {QStringLiteral("rawInput"),
+                         QJsonObject{{QStringLiteral("DurationSeconds"), 45},
+                                     {QStringLiteral("Prompt"), QStringLiteral("Check build")}}}},
+            kNow);
+    QVERIFY(t.apply(QJsonObject{{QStringLiteral("sessionUpdate"), QStringLiteral("tool_call_update")},
+                                {QStringLiteral("toolCallId"), QStringLiteral("agy_t1")},
+                                {QStringLiteral("name"), QStringLiteral("schedule")},
+                                {QStringLiteral("status"), QStringLiteral("completed")},
+                                {QStringLiteral("rawOutput"), QJsonObject{{QStringLiteral("output"), QStringLiteral("Scheduled timer task_abc123")}}}},
+                    kNow));
+    QCOMPARE(t.jobs().size(), 1);
+    QCOMPARE(t.jobs().first().kind, AcpScheduledJob::Kind::Wake);
+    QCOMPARE(t.jobs().first().fireAtMs, kNow + 45'000);
+    QCOMPARE(t.jobs().first().prompt, QStringLiteral("Check build"));
+
+    // agy recurring cron via `schedule` with CronExpression.
+    QVERIFY(t.apply(QJsonObject{{QStringLiteral("sessionUpdate"), QStringLiteral("tool_call_update")},
+                                {QStringLiteral("toolCallId"), QStringLiteral("agy_c1")},
+                                {QStringLiteral("name"), QStringLiteral("schedule")},
+                                {QStringLiteral("status"), QStringLiteral("completed")},
+                                {QStringLiteral("rawInput"),
+                                 QJsonObject{{QStringLiteral("CronExpression"), QStringLiteral("*/5 * * * *")},
+                                             {QStringLiteral("Prompt"), QStringLiteral("Poll status")}}},
+                                {QStringLiteral("rawOutput"), QJsonObject{{QStringLiteral("output"), QStringLiteral("TaskId: cron_999")}}}},
+                    kNow));
+    QCOMPARE(t.jobs().size(), 2);
+    QCOMPARE(t.jobs().at(1).kind, AcpScheduledJob::Kind::Cron);
+    QCOMPARE(t.jobs().at(1).id, QStringLiteral("cron_999"));
+    QCOMPARE(t.jobs().at(1).cron, QStringLiteral("*/5 * * * *"));
+    QVERIFY(t.jobs().at(1).recurring);
+
+    // agy `manage_task` kill removes matching scheduled job by TaskId.
+    QVERIFY(t.apply(QJsonObject{{QStringLiteral("sessionUpdate"), QStringLiteral("tool_call_update")},
+                                {QStringLiteral("toolCallId"), QStringLiteral("agy_k1")},
+                                {QStringLiteral("name"), QStringLiteral("manage_task")},
+                                {QStringLiteral("status"), QStringLiteral("completed")},
+                                {QStringLiteral("rawInput"),
+                                 QJsonObject{{QStringLiteral("Action"), QStringLiteral("kill")},
+                                             {QStringLiteral("TaskId"), QStringLiteral("cron_999")}}}},
+                    kNow));
+    QCOMPARE(t.jobs().size(), 1);
+    QCOMPARE(t.jobs().first().kind, AcpScheduledJob::Kind::Wake);
 }
 
 QTEST_GUILESS_MAIN(TestAcpScheduledJobs)

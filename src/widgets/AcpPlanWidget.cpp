@@ -67,7 +67,7 @@ protected:
 class PlanStatusGlyph final : public QWidget
 {
 public:
-    enum Kind : std::uint8_t { Pending, Running, Done };
+    enum Kind : std::uint8_t { Pending, Running, Done, Skipped, Failed };
 
     explicit PlanStatusGlyph(QWidget *parent)
         : QWidget(parent)
@@ -114,6 +114,21 @@ protected:
             p.drawPath(path);
             return;
         }
+        if (m_kind == Skipped) {
+            QPen pen(palette().color(QPalette::PlaceholderText), 1.5, Qt::SolidLine, Qt::RoundCap);
+            p.setPen(pen);
+            p.drawLine(QPointF(r.left() + 1.0, r.center().y()),
+                       QPointF(r.right() - 1.0, r.center().y()));
+            return;
+        }
+        if (m_kind == Failed) {
+            QPen pen(QColor(QStringLiteral("#d9534f")), 1.6, Qt::SolidLine, Qt::RoundCap);
+            p.setPen(pen);
+            const QRectF cr = r.adjusted(1.0, 1.0, -1.0, -1.0);
+            p.drawLine(cr.topLeft(), cr.bottomRight());
+            p.drawLine(cr.topRight(), cr.bottomLeft());
+            return;
+        }
         QPen pen(palette().color(QPalette::PlaceholderText), 1.4);
         p.setPen(pen);
         p.setBrush(Qt::NoBrush);
@@ -127,11 +142,21 @@ private:
 
 PlanStatusGlyph::Kind kindForStatus(const QString &status)
 {
-    if (status == QLatin1String("completed"))
+    if (status == QLatin1String("completed") || status == QLatin1String("done"))
         return PlanStatusGlyph::Done;
     if (status == QLatin1String("in_progress") || status == QLatin1String("running"))
         return PlanStatusGlyph::Running;
+    if (status == QLatin1String("skipped"))
+        return PlanStatusGlyph::Skipped;
+    if (status == QLatin1String("failed"))
+        return PlanStatusGlyph::Failed;
     return PlanStatusGlyph::Pending;
+}
+
+bool statusNeedsResume(const QString &status)
+{
+    const auto kind = kindForStatus(status);
+    return kind == PlanStatusGlyph::Pending || kind == PlanStatusGlyph::Running;
 }
 
 int measureRowHeight(QWidget *row, int rowWidth)
@@ -188,7 +213,7 @@ AcpPlanWidget::AcpPlanWidget(QWidget *parent)
     connect(m_resumeBtn, &QPushButton::clicked, this, [this]() {
         QStringList lines;
         for (const auto &e : m_entries) {
-            if (e.status != QLatin1String("completed"))
+            if (statusNeedsResume(e.status))
                 lines.append(QStringLiteral("- ") + e.text);
         }
         if (!lines.isEmpty()) {
@@ -276,8 +301,16 @@ void AcpPlanWidget::setEntries(const QList<AcpProtocol::AcpPlanEntry> &entries)
         auto *text = new QLabel(entry.text, row);
         text->setWordWrap(true);
         text->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        if (kind == PlanStatusGlyph::Done)
+        if (kind == PlanStatusGlyph::Done) {
             text->setStyleSheet(QStringLiteral("color: palette(placeholder-text);"));
+        } else if (kind == PlanStatusGlyph::Skipped) {
+            text->setStyleSheet(QStringLiteral(
+                "color: palette(placeholder-text); text-decoration: line-through;"));
+            row->setToolTip(tr("Skipped"));
+        } else if (kind == PlanStatusGlyph::Failed) {
+            text->setStyleSheet(QStringLiteral("color: #d9534f;"));
+            row->setToolTip(tr("Failed"));
+        }
 
         rl->addWidget(icon, 0, Qt::AlignTop);
         rl->addWidget(text, 1);
@@ -311,11 +344,23 @@ void AcpPlanWidget::updateBadge()
         return;
     }
     int completed = 0;
+    int skipped = 0;
+    int failed = 0;
     for (const auto &e : m_entries) {
-        if (e.status == QLatin1String("completed"))
+        const auto kind = kindForStatus(e.status);
+        if (kind == PlanStatusGlyph::Done)
             ++completed;
+        else if (kind == PlanStatusGlyph::Skipped)
+            ++skipped;
+        else if (kind == PlanStatusGlyph::Failed)
+            ++failed;
     }
-    m_badge->setText(QStringLiteral("%1/%2").arg(completed).arg(m_entries.size()));
+    QString badge = QStringLiteral("%1/%2").arg(completed).arg(m_entries.size());
+    if (failed > 0)
+        badge += tr(" · %1 failed").arg(failed);
+    else if (skipped > 0)
+        badge += tr(" · %1 skipped").arg(skipped);
+    m_badge->setText(badge);
 }
 
 void AcpPlanWidget::updateResumeButton()
@@ -326,7 +371,7 @@ void AcpPlanWidget::updateResumeButton()
     }
     bool hasIncomplete = false;
     for (const auto &e : m_entries) {
-        if (e.status != QLatin1String("completed")) {
+        if (statusNeedsResume(e.status)) {
             hasIncomplete = true;
             break;
         }

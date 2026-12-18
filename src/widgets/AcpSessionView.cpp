@@ -20,6 +20,7 @@
 #include "control/ControlEvents.h"
 
 #include "AcpAgentRegistry.h"
+#include "AcpBackgroundTasksStrip.h"
 #include "AcpConnection.h"
 #include "AcpConversationCopy.h"
 #include "AcpDiffStat.h"
@@ -350,6 +351,9 @@ public:
             a->setCheckable(true);
             a->setChecked(i == currentIndex());
             a->setData(itemData(i));
+            const QString tip = itemData(i, Qt::ToolTipRole).toString();
+            if (!tip.isEmpty())
+                a->setToolTip(tip);
             items->addAction(a);
         }
         menu->setMinimumWidth(width());
@@ -397,6 +401,8 @@ AcpSessionView::AcpSessionView(AcpSessionModel *model,
     wireSignals();
     loadPrewalkTarget();
     hydrateFromModel();
+    refreshAuthActions();
+    refreshBackgroundTasksStrip();
     updateImproveButtonState();
 }
 
@@ -597,6 +603,16 @@ void AcpSessionView::buildUi()
     m_autoApproveAction = moreMenu->addAction(tr("Auto-approve permissions"));
     m_autoApproveAction->setCheckable(true);
     m_autoApproveAction->setToolTip(tr("Automatically allow all tool calls this agent requests"));
+    m_logoutAction = moreMenu->addAction(tr("Sign out"));
+    m_logoutAction->setObjectName(QStringLiteral("chatSignOut"));
+    m_logoutAction->setToolTip(tr("Sign out of this agent account"));
+    m_logoutAction->setVisible(false);
+    connect(m_logoutAction, &QAction::triggered, this, [this]() {
+        if (!m_connection || !m_connection->capabilities().authLogout)
+            return;
+        setBanner(tr("Signing out…"), BannerKind::Info);
+        m_connection->logout();
+    });
     m_moreBtn->setMenu(moreMenu);
     m_newWorktreeCheck = new QCheckBox(tr("New worktree"), this);
     m_newWorktreeCheck->setObjectName(QStringLiteral("chatNewWorktree"));
@@ -835,6 +851,24 @@ void AcpSessionView::buildUi()
 
     outer->addLayout(btnRow);
 
+    // 7b. Live background tasks / schedules strip below the composer (hidden
+    // when empty, O(K) over active tasks only).
+    m_backgroundTasksStrip = new AcpBackgroundTasksStrip(this);
+    connect(m_backgroundTasksStrip, &AcpBackgroundTasksStrip::stopRequested, this,
+            [this](const QString &taskId) {
+        if (m_connection)
+            m_connection->stopBackgroundTask(taskId);
+    });
+    connect(m_backgroundTasksStrip, &AcpBackgroundTasksStrip::toolCallActivated, this,
+            [this](const QString &toolCallId) {
+        AcpToolCallCard *card = toolCallCard(toolCallId);
+        if (!card || !m_scroll)
+            return;
+        m_stickToBottom = false;
+        m_scroll->ensureWidgetVisible(card, 0, 24);
+    });
+    outer->addWidget(m_backgroundTasksStrip);
+
     connect(m_sendBtn,   &QPushButton::clicked, this, &AcpSessionView::onSendClicked);
     connect(m_cancelBtn, &QPushButton::clicked, this, &AcpSessionView::onCancelClicked);
     connect(m_attachBtn, &QToolButton::clicked, this, &AcpSessionView::onAttachClicked);
@@ -973,6 +1007,12 @@ void AcpSessionView::wireSignals()
                 this, [this]() { releaseWorkHeldFold(true); });
         connect(m_connection, &AcpConnection::errorOccurred,
                 this, &AcpSessionView::onErrorOccurred);
+        connect(m_connection, &AcpConnection::turnStoppedAbnormally,
+                this, &AcpSessionView::onTurnStoppedAbnormally);
+        connect(m_connection, &AcpConnection::authenticationFinished,
+                this, &AcpSessionView::onAuthenticationFinished);
+        connect(m_connection, &AcpConnection::logoutFinished,
+                this, &AcpSessionView::onLogoutFinished);
         // A restored session's first send waits for its agent to resume.
         connect(m_connection, &AcpConnection::initialized,
                 this, &AcpSessionView::onConnectionReady);
@@ -1258,6 +1298,8 @@ void AcpSessionView::rebind(AcpSessionModel *model, AcpConnection *connection)
     // the (presumably empty) new model state.
     wireSignals();
     hydrateFromModel();
+    refreshAuthActions();
+    refreshBackgroundTasksStrip();
     updateSendButton();
     refreshBusyPlaceholder();
 }
@@ -1304,6 +1346,8 @@ void AcpSessionView::rebindConnection(AcpConnection *connection)
     }
     wireSignals();
     clearBanner();
+    refreshAuthActions();
+    refreshBackgroundTasksStrip();
     refreshWaiting();
     updateSendButton();
 }
@@ -1506,6 +1550,8 @@ QString AcpSessionView::modelLabel(const QString &modelId) const
 
 void AcpSessionView::onConnectionReady()
 {
+    refreshAuthActions();
+    refreshSelectorTooltips();
     if (!m_parked.active)
         return;
     ParkedSend parked = std::move(m_parked);
@@ -2580,6 +2626,9 @@ void AcpSessionView::onToolCallAddedOrUpdated(const QString &toolCallId)
     } else {
         card->apply(cardUpdateFrom(tc));
     }
+    if (tc.backgroundRunning || (m_backgroundTasksStrip && m_backgroundTasksStrip->containsToolCall(toolCallId))) {
+        refreshBackgroundTasksStrip();
+    }
 }
 
 // The subagent's calls render inside the Agent card that spawned it, so they
@@ -2724,6 +2773,8 @@ void AcpSessionView::onMetadataChanged()
             if (label.isEmpty()) continue;
             if (m_modelCombo->findData(ch.value) >= 0) continue;
             m_modelCombo->addItem(label, ch.value);
+            if (!ch.description.isEmpty())
+                m_modelCombo->setItemData(m_modelCombo->count() - 1, ch.description, Qt::ToolTipRole);
         }
         const QString currentVal = modelOpt->currentValue.toString();
         if (!currentVal.isEmpty()) {
@@ -2754,6 +2805,8 @@ void AcpSessionView::onMetadataChanged()
             }
             if (m_modelCombo->findData(id) >= 0) continue;
             m_modelCombo->addItem(label, id);
+            if (!m.description.isEmpty())
+                m_modelCombo->setItemData(m_modelCombo->count() - 1, m.description, Qt::ToolTipRole);
         }
 
         QString currentId = m_model->currentModelId();
@@ -2770,6 +2823,8 @@ void AcpSessionView::onMetadataChanged()
     const auto &modes = m_model->availableModes();
     for (const auto &m : modes) {
         m_modeCombo->addItem(m.name.isEmpty() ? m.id : m.name, m.id);
+        if (!m.description.isEmpty())
+            m_modeCombo->setItemData(m_modeCombo->count() - 1, m.description, Qt::ToolTipRole);
     }
     if (!m_model->currentModeId().isEmpty()) {
         const int idx = m_modeCombo->findData(m_model->currentModeId());
@@ -2788,6 +2843,8 @@ void AcpSessionView::onMetadataChanged()
             if (label.isEmpty()) continue;
             if (m_effortCombo->findData(ch.value) >= 0) continue;
             m_effortCombo->addItem(label, ch.value);
+            if (!ch.description.isEmpty())
+                m_effortCombo->setItemData(m_effortCombo->count() - 1, ch.description, Qt::ToolTipRole);
         }
         const QString currentVal = effortOpt->currentValue.toString();
         if (!currentVal.isEmpty()) {
@@ -2927,6 +2984,8 @@ void AcpSessionView::onIsProcessingChanged(bool processing)
     // Recompute the input busy-placeholder against the new ACP state (it also
     // depends on m_goalRunning, so the union is resolved inside).
     refreshBusyPlaceholder();
+    refreshWaiting();
+    refreshBackgroundTasksStrip();
 
     if (!processing && (m_promptQueue.size() > 0 || m_idlePromptSupplier))
         scheduleFlushQueuedPrompt();
@@ -3102,6 +3161,10 @@ void AcpSessionView::refreshSelectorTooltips()
                                    : QLatin1Char('\n') + tr("Applies to this session only");
     if (m_modelCombo) {
         QString tip = tr("Model");
+        if (m_connection) {
+            if (const auto tier = m_connection->tierInfo(); tier && !tier->name.isEmpty())
+                tip += QLatin1Char('\n') + tr("Plan: %1").arg(tier->name);
+        }
         if (m_prewalkAvailable && (m_prewalk.sessionSelection() || !m_prewalk.target().isEmpty()))
             tip += QLatin1Char('\n') + prewalkStatus();
         m_modelCombo->setToolTip(tip + suffix);
@@ -3112,9 +3175,41 @@ void AcpSessionView::refreshSelectorTooltips()
         m_effortCombo->setToolTip(tr("Effort") + suffix);
 }
 
+void AcpSessionView::refreshAuthActions()
+{
+    if (m_logoutAction) {
+        m_logoutAction->setVisible(m_connection && m_connection->capabilities().authLogout);
+    }
+}
+
+void AcpSessionView::offerSignInBanner(const QString &message, BannerKind kind)
+{
+    setBanner(message, kind);
+    if (!m_connection)
+        return;
+    const auto method = m_connection->preferredRpcAuthMethod();
+    if (!method)
+        return;
+    const QString methodId = method->id;
+    const QString label = method->name.isEmpty() ? tr("Sign in") : method->name;
+    setBannerAction(label, [this, methodId]() {
+        if (!m_connection)
+            return;
+        setBanner(tr("Signing in — complete authentication in your browser…"), BannerKind::Info);
+        m_connection->authenticate(methodId);
+    });
+}
+
 bool AcpSessionView::isWaitingForUser() const
 {
-    return m_pendingForm || (m_connection && m_connection->hasPendingPermissions());
+    if (m_pendingForm)
+        return true;
+    if (!m_connection)
+        return false;
+    if (m_connection->hasPendingPermissions())
+        return true;
+    const bool processing = m_model && m_model->isProcessing();
+    return !processing && m_connection->questionAwaitsAnswer();
 }
 
 void AcpSessionView::refreshWaiting()
@@ -3332,12 +3427,54 @@ void AcpSessionView::onRequestFailed(const QString &message)
 
 void AcpSessionView::onErrorOccurred(AcpErrorClassifier::AcpErrorKind kind, const QString &friendly)
 {
+    if (kind == AcpErrorClassifier::AcpErrorKind::AuthRequired
+        && m_connection && m_connection->preferredRpcAuthMethod().has_value()) {
+        offerSignInBanner(tr("Authentication required — sign in to continue"), BannerKind::Warning);
+        return;
+    }
     BannerKind bk = BannerKind::Warning;
     if (kind == AcpErrorClassifier::AcpErrorKind::SpawnFailed
         || kind == AcpErrorClassifier::AcpErrorKind::InitFailed) {
         bk = BannerKind::Error;
     }
     setBanner(friendly, bk);
+}
+
+void AcpSessionView::onTurnStoppedAbnormally(const QString &stopReason)
+{
+    if (stopReason == QLatin1String("max_tokens")) {
+        setBanner(tr("Response stopped early — output token limit reached"), BannerKind::Warning);
+    } else if (stopReason == QLatin1String("max_turn_requests")) {
+        setBanner(tr("Turn stopped early — maximum tool steps reached"), BannerKind::Warning);
+    } else if (stopReason == QLatin1String("refusal")) {
+        setBanner(tr("The model declined to complete this request"), BannerKind::Warning);
+    }
+}
+
+void AcpSessionView::onAuthenticationFinished(bool ok, const QString &error)
+{
+    if (ok) {
+        clearBanner();
+        return;
+    }
+    const QString trimmed = error.trimmed();
+    offerSignInBanner(trimmed.isEmpty()
+                          ? tr("Sign-in failed — try again or open Debug for details")
+                          : tr("Sign-in failed — %1").arg(trimmed),
+                      BannerKind::Error);
+}
+
+void AcpSessionView::onLogoutFinished(bool ok, const QString &error)
+{
+    if (ok) {
+        offerSignInBanner(tr("Signed out — sign in to start a new session"), BannerKind::Info);
+        return;
+    }
+    const QString trimmed = error.trimmed();
+    setBanner(trimmed.isEmpty()
+                  ? tr("Sign-out failed — open Debug for details")
+                  : tr("Sign-out failed — %1").arg(trimmed),
+              BannerKind::Error);
 }
 
 void AcpSessionView::insertTextToInput(const QString &text)
@@ -4178,6 +4315,7 @@ void AcpSessionView::onElapsedTick()
 void AcpSessionView::onBackgroundTaskCountChanged(int)
 {
     updateElapsedLabel();
+    refreshBackgroundTasksStrip();
     releaseWorkHeldFold();
 }
 
@@ -4216,7 +4354,113 @@ void AcpSessionView::onScheduledJobsChanged()
 {
     ++m_scheduledRev;
     updateElapsedLabel();
+    refreshBackgroundTasksStrip();
     releaseWorkHeldFold(); // a Monitor watch expired or was stopped
+}
+
+void AcpSessionView::refreshBackgroundTasksStrip()
+{
+    if (!m_backgroundTasksStrip)
+        return;
+
+    QVector<AcpBackgroundTasksStrip::Item> items;
+    const QList<AcpProtocol::AcpBackgroundTask> airTasks =
+        m_connection ? m_connection->backgroundTasks() : QList<AcpProtocol::AcpBackgroundTask>{};
+    QHash<QString, const AcpProtocol::AcpBackgroundTask *> airByToolCall;
+    airByToolCall.reserve(airTasks.size());
+    for (const auto &t : airTasks) {
+        if (!t.toolCallId.isEmpty())
+            airByToolCall.insert(t.toolCallId, &t);
+    }
+
+    QSet<QString> listedAirTasks;
+    if (m_model) {
+        const auto runningCalls = m_model->backgroundRunningToolCalls();
+        items.reserve(runningCalls.size() + airTasks.size());
+        for (const auto &tc : runningCalls) {
+            AcpBackgroundTasksStrip::Item item;
+            item.kind = AcpBackgroundTasksStrip::Item::Kind::Running;
+            item.id = tc.id;
+            item.toolCallId = tc.id;
+            if (tc.startedAtMs > 0) {
+                item.timeLabel = QStringLiteral("[%1]")
+                    .arg(QDateTime::fromMSecsSinceEpoch(tc.startedAtMs).toString(QStringLiteral("HH:mm:ss")));
+            }
+            item.title = AcpToolCallCard::enrichedTitle(tc).simplified();
+            if (item.title.isEmpty())
+                item.title = tc.title.isEmpty() ? tc.name : tc.title;
+            item.statusText = tr("running");
+            if (const auto *air = airByToolCall.value(tc.id, nullptr)) {
+                item.stopTaskId = air->taskId;
+                item.canStop = air->canStop;
+                listedAirTasks.insert(air->taskId);
+            }
+            item.tooltip = item.timeLabel.isEmpty()
+                ? QStringLiteral("%1 (%2)").arg(item.title, item.statusText)
+                : QStringLiteral("%1 %2 (%3)").arg(item.timeLabel, item.title, item.statusText);
+            items.append(std::move(item));
+        }
+    }
+
+    for (const auto &t : airTasks) {
+        if (listedAirTasks.contains(t.taskId))
+            continue;
+        AcpBackgroundTasksStrip::Item item;
+        item.kind = AcpBackgroundTasksStrip::Item::Kind::Running;
+        item.id = t.taskId;
+        item.toolCallId = t.toolCallId;
+        item.stopTaskId = t.taskId;
+        item.canStop = t.canStop;
+        item.title = t.name.isEmpty() ? t.taskId : t.name.simplified();
+        item.statusText = tr("running");
+        item.tooltip = QStringLiteral("%1 (%2)").arg(item.title, item.statusText);
+        items.append(std::move(item));
+    }
+
+    if (m_connection) {
+        const auto &jobs = m_connection->scheduledJobs();
+        items.reserve(items.size() + jobs.size());
+        for (const auto &job : jobs) {
+            AcpBackgroundTasksStrip::Item item;
+            item.id = QStringLiteral("job:%1:%2").arg(static_cast<int>(job.kind)).arg(job.id);
+            item.tooltip = AcpProtocol::formatScheduledJob(job);
+            if (job.kind == AcpProtocol::AcpScheduledJob::Kind::Monitor) {
+                item.kind = AcpBackgroundTasksStrip::Item::Kind::Running;
+                if (job.fireAtMs > 0) {
+                    item.timeLabel = QStringLiteral("[%1]")
+                        .arg(QDateTime::fromMSecsSinceEpoch(job.fireAtMs).toString(QStringLiteral("HH:mm:ss")));
+                }
+                item.title = job.prompt.simplified();
+                if (item.title.isEmpty())
+                    item.title = job.command.simplified();
+                if (item.title.isEmpty())
+                    item.title = tr("Monitor");
+                item.statusText = tr("watching");
+            } else if (job.kind == AcpProtocol::AcpScheduledJob::Kind::Wake) {
+                item.kind = AcpBackgroundTasksStrip::Item::Kind::Scheduled;
+                if (job.fireAtMs > 0) {
+                    item.timeLabel = QStringLiteral("[%1]")
+                        .arg(QDateTime::fromMSecsSinceEpoch(job.fireAtMs).toString(QStringLiteral("HH:mm:ss")));
+                }
+                item.title = job.prompt.simplified();
+                if (item.title.isEmpty())
+                    item.title = tr("Scheduled wake-up");
+                item.statusText = tr("scheduled");
+            } else {
+                item.kind = AcpBackgroundTasksStrip::Item::Kind::Scheduled;
+                const QString sched = job.humanSchedule.isEmpty() ? job.cron : job.humanSchedule;
+                if (!sched.isEmpty())
+                    item.timeLabel = QStringLiteral("[%1]").arg(sched);
+                item.title = job.prompt.simplified();
+                if (item.title.isEmpty())
+                    item.title = sched;
+                item.statusText = job.recurring ? tr("recurring") : tr("once");
+            }
+            items.append(std::move(item));
+        }
+    }
+
+    m_backgroundTasksStrip->setItems(items);
 }
 
 void AcpSessionView::updateElapsedLabel()

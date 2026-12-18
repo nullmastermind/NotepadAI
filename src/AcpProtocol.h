@@ -43,6 +43,8 @@ constexpr int kProtocolVersion = 1;
 
 // JSON-RPC method names — keep colocated so a protocol revision is one PR.
 constexpr const char *kMethodInitialize          = "initialize";
+constexpr const char *kMethodAuthenticate        = "authenticate";
+constexpr const char *kMethodLogout              = "logout";
 constexpr const char *kMethodSessionNew          = "session/new";
 constexpr const char *kMethodSessionResume       = "session/resume";
 constexpr const char *kMethodSessionLoad         = "session/load";
@@ -87,10 +89,41 @@ struct AcpUsage
 {
     std::optional<int> inputTokens;
     std::optional<int> outputTokens;
+    std::optional<int> cachedReadTokens;
+    std::optional<int> cachedWriteTokens;
+    std::optional<int> thoughtTokens;
     std::optional<int> totalTokens;
     std::optional<int> maxTokens;
     std::optional<double> costAmount;
     std::optional<QString> costCurrency;
+};
+
+struct AcpAuthMethod
+{
+    QString id;
+    QString name;
+    QString description;
+    QString type; // e.g. "terminal" for terminal-only login; empty / "agent" for RPC authenticate
+    QStringList args;
+
+    // True when this method can be invoked over JSON-RPC `authenticate {methodId}`.
+    bool isRpcAuthenticable() const
+    {
+        return !id.isEmpty()
+            && type != QLatin1String("terminal")
+            && id != QLatin1String("terminal-login")
+            && id != QLatin1String("gemini-api-key");
+    }
+};
+
+struct AcpTierInfo
+{
+    QString id;
+    QString name;
+    QString upgradeUri;
+
+    bool isEmpty() const { return id.isEmpty() && name.isEmpty(); }
+    bool operator==(const AcpTierInfo &) const = default;
 };
 
 // agy acp's Auto review of a call that needed permission, in `auto` and
@@ -185,6 +218,8 @@ struct AcpToolCallUpdate
     // eager tool_call can miss it, the refining update carries it.
     std::optional<QString> parentToolCallId;
     std::optional<AcpAutoReview> autoReview;
+    // File locations reported on a tool_call_update even when rawInput is omitted.
+    std::optional<QJsonArray> locations;
 };
 
 struct AcpPlanEntry
@@ -208,6 +243,13 @@ struct AcpPermissionRequest
     QList<AcpPermissionOption> options;
     // agy: why its Auto review asks the user (always an escalated decision).
     std::optional<AcpAutoReview> autoReview;
+    // Tool-call context carried on session/request_permission (e.g. agy diff
+    // previews, normalized tool input/name/kind so the prompt renders diffs
+    // and clean titles instead of dropping them).
+    QJsonArray content;
+    QString toolName;
+    QString toolKind;
+    QJsonObject rawInput;
 };
 
 struct AcpModeInfo
@@ -228,6 +270,7 @@ struct AcpConfigOptionChoice
 {
     QString value; // canonical id sent back via session/set_config_option
     QString name;  // user-facing label
+    QString description;
 };
 
 struct AcpConfigOption
@@ -272,11 +315,23 @@ struct AcpCapabilities
     // `agentCapabilities._meta.antigravity.systemPrompt.append` (agy acp):
     // session/new, /resume and /load take `_meta.antigravity.systemPrompt.append`.
     bool antigravitySystemPromptAppend{false};
+    // `agentCapabilities.auth.logout`: agent supports JSON-RPC `logout`.
+    bool authLogout{false};
+    // `agentCapabilities._meta.antigravity.tier`: session/new returns tier info.
+    bool antigravityTier{false};
+    // `agentCapabilities._meta.antigravity.autoReview`: agent emits autoReview metadata.
+    bool antigravityAutoReview{false};
 };
 
 // initialize result -> capabilities. Spec key `agentCapabilities` (loadSession,
 // sessionCapabilities.resume), falling back to the legacy `capabilities`.
 AcpCapabilities parseAgentCapabilities(const QJsonObject &initializeResult);
+// initialize result -> advertised authentication methods (`authMethods`).
+QList<AcpAuthMethod> parseAuthMethods(const QJsonObject &initializeResult);
+// `_meta.antigravity.turnUsage` on a usage_update notification.
+std::optional<AcpUsage> antigravityTurnUsage(const QJsonObject &meta);
+// `_meta.antigravity.tier` on a session/new result.
+std::optional<AcpTierInfo> antigravityTierInfo(const QJsonObject &meta);
 
 // ----- Free helpers (unit-testable in isolation) -------------------------
 
@@ -428,7 +483,7 @@ QJsonObject sessionNameMeta(const QString &name);
 // With `questionForms` (grill_me attached) question rounds go to grill_me,
 // else every question is plain text. Tested live (agy 1.5.10): the model asks
 // in text even when the user asks it to use ask_question.
-QJsonObject antigravitySessionMeta(bool questionForms);
+QJsonObject antigravitySessionMeta(bool questionForms, const QStringList &eagerMcpServers = {});
 // The live rename: `/rename <name>` (claude-agent-acp advertises it).
 QString renameCommandText(const QString &name);
 
@@ -454,10 +509,14 @@ void normalizeDiffPaths(QJsonArray &content);
 // `description` / `subagent_type` (a Claude Agent call). Keys are moved, not
 // copied. No-op for other agents' input.
 void normalizeAntigravityToolInput(QJsonObject &rawInput);
-// Antigravity's placeholder titles ("Run <name>", read/edit "File <path>",
-// run_command's bare command line): the card names such a call by what it did
-// (Read: / Edit: / Command: / Agent ...) instead of "<name>: <title>".
+// Antigravity's placeholder titles ("Run <name>", read/edit "File <path>" or
+// bare "File", run_command's bare command line): the card names such a call by
+// what it did (Read: / Edit: / Command: / Agent ...) instead of "<name>: <title>".
 bool isAntigravityPlaceholderTitle(const QString &name, const QString &title, const QString &kind);
+// Antigravity stepview already formats many snake_case tool titles cleanly
+// (e.g. `Grep "foo" in src`, `Directory src`, `"qt" on Web`). Avoid prepending
+// the raw snake_case tool name in front of those titles.
+bool isAntigravityFormattedTitle(const QString &name, const QString &title);
 // agy has no `plan` update: its plan is the `update_steps` tool, whose input is
 // `steps: [{title, status: pending|in_progress|done}]` (the whole list each
 // call). Plan entries in the spec's statuses (done -> completed); nullopt for

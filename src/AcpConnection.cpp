@@ -125,6 +125,7 @@ QList<AcpProtocol::AcpConfigOption> parseConfigOptions(const QJsonArray &arr)
                 AcpProtocol::AcpConfigOptionChoice ch;
                 ch.value = co2.value(QStringLiteral("value")).toString();
                 ch.name = co2.value(QStringLiteral("name")).toString();
+                ch.description = co2.value(QStringLiteral("description")).toString();
                 if (ch.name.isEmpty()) ch.name = ch.value;
                 if (!ch.value.isEmpty()) co.options.append(ch);
             }
@@ -153,10 +154,15 @@ QString contentArrayText(const QJsonArray &arr)
         QString text;
         if (type == QLatin1String("text")) {
             text = obj.value(QStringLiteral("text")).toString();
+        } else if (type == QLatin1String("resource_link") || type == QLatin1String("resource")) {
+            text = AcpProtocol::contentBlockToChunkText(obj);
         } else if (type == QLatin1String("content")) {
             const QJsonObject inner = obj.value(QStringLiteral("content")).toObject();
-            if (inner.value(QStringLiteral("type")).toString() == QLatin1String("text")) {
-                text = inner.value(QStringLiteral("text")).toString();
+            const QString innerType = inner.value(QStringLiteral("type")).toString();
+            if (innerType == QLatin1String("text")
+                || innerType == QLatin1String("resource_link")
+                || innerType == QLatin1String("resource")) {
+                text = AcpProtocol::contentBlockToChunkText(inner);
             }
         }
         if (text.isEmpty()) {
@@ -496,6 +502,7 @@ void AcpConnection::sendInitialize()
                     m_agentInfo.title = agentObj.value(QStringLiteral("title")).toString();
                     m_agentInfo.version = agentObj.value(QStringLiteral("version")).toString();
                     m_capabilities = AcpProtocol::parseAgentCapabilities(r);
+                    m_authMethods = AcpProtocol::parseAuthMethods(r);
                     if (m_resumeSessionId.isEmpty())
                         sendNewSession();
                     else
@@ -527,11 +534,21 @@ void AcpConnection::sendNewSession()
 void AcpConnection::insertSessionMeta(QJsonObject &params) const
 {
     // agy says it takes a system-prompt addition (initialize _meta): keep its
-    // model off ask_question. Sent on every session/new, /resume and /load:
-    // each one sets it again, none adds a copy (measured with inputTokens).
+    // model off ask_question, and mark our host MCP servers eager so agy does
+    // not hide grill_me / team behind deferred tool search. Sent on every
+    // session/new, /resume and /load: each one sets it again, none adds a copy.
     if (m_capabilities.antigravitySystemPromptAppend) {
+        QStringList eagerServers;
+        eagerServers.reserve(m_mcpServers.size());
+        for (const auto &v : m_mcpServers) {
+            const QString name = v.toObject().value(QStringLiteral("name")).toString();
+            if (!name.isEmpty())
+                eagerServers.append(name);
+        }
         params.insert(QStringLiteral("_meta"),
-                      AcpProtocol::antigravitySessionMeta(hasMcpServer(QLatin1String(GrillMeForm::kServerName))));
+                      AcpProtocol::antigravitySessionMeta(
+                          hasMcpServer(QLatin1String(GrillMeForm::kServerName)),
+                          eagerServers));
         return;
     }
     // Other agents never see the Claude Code option.
@@ -672,6 +689,8 @@ void AcpConnection::finishSessionSetup(const QJsonObject &r, const char *method)
         : r.value(QStringLiteral("currentModel")).toString();
 
     m_configOptions = parseConfigOptions(r.value(QStringLiteral("configOptions")).toArray());
+    if (const auto tier = AcpProtocol::antigravityTierInfo(r.value(QStringLiteral("_meta")).toObject()))
+        m_tierInfo = tier;
 
     // Emit BEFORE flushing any prompts queued during session setup.
     // The view applies the user's saved per-agent preferences
@@ -862,15 +881,26 @@ void AcpConnection::dispatchSessionPrompt(const QString &text,
                         }
                     } else if (result.isObject()) {
                         stopSessionBusyRetry();
+                        const QJsonObject resObj = result.toObject();
+                        const QString stopReason = resObj.value(QStringLiteral("stopReason")).toString();
                         AcpProtocol::AcpUsage usage;
                         const QJsonObject usageObj =
-                            result.toObject().value(QStringLiteral("usage")).toObject();
+                            resObj.value(QStringLiteral("usage")).toObject();
                         if (!usageObj.isEmpty()) {
                             if (usageObj.contains(QStringLiteral("inputTokens"))) {
                                 usage.inputTokens = usageObj.value(QStringLiteral("inputTokens")).toInt();
                             }
                             if (usageObj.contains(QStringLiteral("outputTokens"))) {
                                 usage.outputTokens = usageObj.value(QStringLiteral("outputTokens")).toInt();
+                            }
+                            if (usageObj.contains(QStringLiteral("cachedReadTokens"))) {
+                                usage.cachedReadTokens = usageObj.value(QStringLiteral("cachedReadTokens")).toInt();
+                            }
+                            if (usageObj.contains(QStringLiteral("cachedWriteTokens"))) {
+                                usage.cachedWriteTokens = usageObj.value(QStringLiteral("cachedWriteTokens")).toInt();
+                            }
+                            if (usageObj.contains(QStringLiteral("thoughtTokens"))) {
+                                usage.thoughtTokens = usageObj.value(QStringLiteral("thoughtTokens")).toInt();
                             }
                             if (usageObj.contains(QStringLiteral("totalTokens"))) {
                                 usage.totalTokens = usageObj.value(QStringLiteral("totalTokens")).toInt();
@@ -880,20 +910,25 @@ void AcpConnection::dispatchSessionPrompt(const QString &text,
                         const bool hasUsage = usage.inputTokens.value_or(0) > 0
                             || usage.outputTokens.value_or(0) > 0
                             || usage.totalTokens.value_or(0) > 0;
+                        const bool wasCancelled = stopReason == QLatin1String("cancelled");
                         // A prompt answered while another is still out was
                         // steered: agy ends it at once (end_turn, no usage) and
-                        // the turn goes on under the newer prompt.
-                        if (!m_promptProducedOutput && !hasUsage && m_openPrompts <= 1) {
+                        // the turn goes on under the newer prompt. An explicit
+                        // cancel before the first token is also normal.
+                        if (!m_promptProducedOutput && !hasUsage && m_openPrompts <= 1 && !wasCancelled) {
                             emit requestFailed(QStringLiteral("The agent ended the turn without a response. Open Debug for details."));
+                        }
+                        if (stopReason == QLatin1String("max_tokens")
+                            || stopReason == QLatin1String("max_turn_requests")
+                            || stopReason == QLatin1String("refusal")) {
+                            emit turnStoppedAbnormally(stopReason);
                         }
                         // The turn's own end while a call it started is still
                         // open: the agent left it running (agy backgrounds a
                         // run_command past WaitMsBeforeAsync and reports it done
                         // only when the next prompt starts). A cancelled turn's
                         // open calls are not running work.
-                        if (m_openPrompts <= 1
-                            && result.toObject().value(QStringLiteral("stopReason")).toString()
-                                   != QLatin1String("cancelled")) {
+                        if (m_openPrompts <= 1 && !wasCancelled) {
                             markOpenToolCallsBackgrounded();
                             if (!m_leftRunning.isEmpty())
                                 armCatchUp();
@@ -1024,6 +1059,57 @@ void AcpConnection::setConfigOption(const QString &id, const QJsonValue &value)
                         m_configOptions = parseConfigOptions(opts.toArray());
                         emit configOptionsUpdated(m_configOptions);
                     }
+                });
+}
+
+std::optional<AcpProtocol::AcpAuthMethod> AcpConnection::preferredRpcAuthMethod() const
+{
+    for (const auto &m : m_authMethods) {
+        if (m.id == QLatin1String("oauth-personal"))
+            return m;
+    }
+    for (const auto &m : m_authMethods) {
+        if (m.isRpcAuthenticable())
+            return m;
+    }
+    return std::nullopt;
+}
+
+void AcpConnection::authenticate(const QString &methodId)
+{
+    if (methodId.isEmpty())
+        return;
+    QJsonObject params;
+    params.insert(QStringLiteral("methodId"), methodId);
+    sendRequest(AcpProtocol::kMethodAuthenticate, params,
+                [this](const QJsonValue &, const QJsonValue &error) {
+                    if (!error.isUndefined() && !error.isNull()) {
+                        const QString msg = rpcErrorMessage(error);
+                        emit authenticationFinished(false, msg);
+                        return;
+                    }
+                    emit authenticationFinished(true, QString());
+                    if (m_sessionId.isEmpty()) {
+                        if (m_resumeSessionId.isEmpty())
+                            sendNewSession();
+                        else
+                            sendResumeSession();
+                    }
+                });
+}
+
+void AcpConnection::logout()
+{
+    if (!m_capabilities.authLogout)
+        return;
+    sendRequest(AcpProtocol::kMethodLogout, QJsonObject{},
+                [this](const QJsonValue &, const QJsonValue &error) {
+                    if (!error.isUndefined() && !error.isNull()) {
+                        emit logoutFinished(false, rpcErrorMessage(error));
+                        return;
+                    }
+                    m_sessionId.clear();
+                    emit logoutFinished(true, QString());
                 });
 }
 
@@ -1180,6 +1266,8 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
         tc.content = update.value(QStringLiteral("content")).toArray();
         AcpProtocol::normalizeDiffPaths(tc.content);
         tc.rawInput = update.value(QStringLiteral("rawInput")).toObject();
+        AcpProtocol::injectToolCallPath(
+            tc.rawInput, update.value(QStringLiteral("locations")).toArray());
         AcpProtocol::normalizeAntigravityToolInput(tc.rawInput);
         tc.rawOutput = AcpProtocol::rawOutputToObject(update.value(QStringLiteral("rawOutput")));
         tc.groupId = update.value(QStringLiteral("groupId")).toInt(0);
@@ -1201,8 +1289,6 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
             m_advisorToolCallIds.insert(tc.id);
         }
         noteScheduledJobUpdate(update);
-        AcpProtocol::injectToolCallPath(
-            tc.rawInput, update.value(QStringLiteral("locations")).toArray());
         trackToolCallStatus(tc.id, tc.status.isEmpty() ? QStringLiteral("pending") : tc.status);
         emit toolCallReceived(tc);
     } else if (kind == QLatin1String("tool_call_update")) {
@@ -1273,12 +1359,14 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
             u.content = c.toArray();
             AcpProtocol::normalizeDiffPaths(*u.content);
         }
+        const QJsonArray locations = update.value(QStringLiteral("locations")).toArray();
         const QJsonValue ri = update.value(QStringLiteral("rawInput"));
         if (ri.isObject()) {
             u.rawInput = ri.toObject();
+            AcpProtocol::injectToolCallPath(*u.rawInput, locations);
             AcpProtocol::normalizeAntigravityToolInput(*u.rawInput);
-            AcpProtocol::injectToolCallPath(
-                *u.rawInput, update.value(QStringLiteral("locations")).toArray());
+        } else if (!locations.isEmpty()) {
+            u.locations = locations;
         }
         const QJsonValue ro = update.value(QStringLiteral("rawOutput"));
         if (ro.isObject() || ro.isString() || ro.isArray()) {
@@ -1370,6 +1458,16 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
             if (currency.isString()) {
                 usage.costCurrency = currency.toString();
             }
+        }
+        if (const auto turnUsage = AcpProtocol::antigravityTurnUsage(
+                update.value(QStringLiteral("_meta")).toObject())) {
+            usage.inputTokens = turnUsage->inputTokens;
+            usage.outputTokens = turnUsage->outputTokens;
+            usage.cachedReadTokens = turnUsage->cachedReadTokens;
+            usage.cachedWriteTokens = turnUsage->cachedWriteTokens;
+            usage.thoughtTokens = turnUsage->thoughtTokens;
+            if (!usage.totalTokens.has_value())
+                usage.totalTokens = turnUsage->totalTokens;
         }
         emit usageReplaced(usage);
         // claude-agent-acp sends `cost` only from a cycle's SDK result.
@@ -1703,11 +1801,23 @@ void AcpConnection::handleRequestPermission(const QJsonValue &id,
     req.title = params.value(QStringLiteral("title")).toString();
     req.description = params.value(QStringLiteral("description")).toString();
     const QJsonObject toolCall = params.value(QStringLiteral("toolCall")).toObject();
+    req.toolName = toolCall.value(QStringLiteral("name")).toString();
+    req.toolKind = toolCall.value(QStringLiteral("kind")).toString();
+    req.content = toolCall.value(QStringLiteral("content")).toArray();
+    AcpProtocol::normalizeDiffPaths(req.content);
+    req.rawInput = toolCall.value(QStringLiteral("rawInput")).toObject();
+    AcpProtocol::injectToolCallPath(req.rawInput, toolCall.value(QStringLiteral("locations")).toArray());
+    AcpProtocol::normalizeAntigravityToolInput(req.rawInput);
     if (req.title.isEmpty()) {
         req.title = toolCall.value(QStringLiteral("title")).toString();
     }
     if (req.description.isEmpty()) {
-        req.description = contentArrayText(toolCall.value(QStringLiteral("content")).toArray());
+        req.description = contentArrayText(req.content);
+    }
+    if (req.description.isEmpty()) {
+        const QString cmd = req.rawInput.value(QStringLiteral("command")).toString().trimmed();
+        if (!cmd.isEmpty() && !req.title.contains(cmd))
+            req.description = cmd;
     }
     for (const auto &v : params.value(QStringLiteral("options")).toArray()) {
         if (v.isObject()) {
@@ -1726,7 +1836,7 @@ void AcpConnection::handleRequestPermission(const QJsonValue &id,
     const QString policy = m_autoApproveProvider ? m_autoApproveProvider() : QStringLiteral("manual");
     // grill_me ask only shows a form and a team message only queues a prompt
     // (ADR 0008); asking permission first is pure friction.
-    const QString toolName = toolCall.value(QStringLiteral("name")).toString();
+    const QString &toolName = req.toolName;
     const QString toolTitle = toolCall.value(QStringLiteral("title")).toString();
     const QJsonObject toolInput = toolCall.value(QStringLiteral("rawInput")).toObject();
     const bool ownTool = GrillMeForm::isGrillMeToolCall(toolName, toolTitle, toolInput)

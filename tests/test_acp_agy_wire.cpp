@@ -9,20 +9,27 @@
  */
 
 #include <QtTest>
+#include <QComboBox>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QPushButton>
 #include <QTemporaryDir>
+#include <QTextBrowser>
+#include <QToolButton>
 
 #include <memory>
 #include <optional>
 
+#include "AcpBackgroundTasksStrip.h"
 #include "AcpCatchUp.h"
 #include "AcpConnection.h"
 #include "AcpPermissionPrompt.h"
+#include "AcpPlanWidget.h"
 #include "AcpProtocol.h"
 #include "AcpSessionModel.h"
+#include "AcpSessionView.h"
 #include "AcpToolCallCard.h"
 #include "IAcpProcessChannel.h"
 
@@ -333,6 +340,16 @@ private slots:
     void destructor_closesTheSessionThenShutsTheChannelDown();
     void autoReview_onCallsAndPermissionRequests();
     void autoReview_text();
+    void earlyCancel_beforeOutput_isNotAnError();
+    void abnormalStopReasons_emitSignal();
+    void turnUsageAndCachedTokens_preservedAcrossUpdates();
+    void permissionPrompt_rendersDiffAndEnrichedTitle();
+    void toolCard_rendersResourceLinkAndFormattedTitlesAndPendingAskQuestion();
+    void locationsOnlyUpdate_injectsPath();
+    void planWidget_handlesSkippedAndFailedSteps();
+    void configOptions_descriptionsAndDynamicModes();
+    void authLogoutTierAndEagerMcp();
+    void backgroundTasksStrip_showsAgyWorkflowAndScheduleAndClaudeStop();
 };
 
 void TestAcpAgyWire::sessionInfoUpdate_titlesTheSession()
@@ -1016,6 +1033,395 @@ void TestAcpAgyWire::cancelledTurn_doesNotMarkOpenCallsAsBackground()
     s.endPrompt(id, "cancelled");
     QTRY_VERIFY(!s.model->isProcessing());
     QVERIFY(!s.call("call_ping").backgroundRunning);
+}
+
+void TestAcpAgyWire::earlyCancel_beforeOutput_isNotAnError()
+{
+    Session s;
+    QSignalSpy failed(&s.conn, &AcpConnection::requestFailed);
+    const int id = s.prompt(QStringLiteral("hello"));
+    // Cancelled before any chunk or usage arrived: must NOT emit an error banner.
+    s.channel->pushStdout(QStringLiteral(R"({"jsonrpc":"2.0","result":{"stopReason":"cancelled"},"id":%1})")
+                              .arg(id).toUtf8() + '\n');
+    QTRY_VERIFY(!s.model->isProcessing());
+    QCOMPARE(failed.count(), 0);
+}
+
+void TestAcpAgyWire::abnormalStopReasons_emitSignal()
+{
+    Session s;
+    QSignalSpy stopped(&s.conn, &AcpConnection::turnStoppedAbnormally);
+    for (const char *reason : {"max_tokens", "max_turn_requests", "refusal"}) {
+        const int id = s.prompt(QStringLiteral("go"));
+        s.push(kBlueText);
+        s.endPrompt(id, reason);
+        QTRY_VERIFY(!s.model->isProcessing());
+    }
+    QCOMPARE(stopped.count(), 3);
+    QCOMPARE(stopped.at(0).at(0).toString(), QStringLiteral("max_tokens"));
+    QCOMPARE(stopped.at(1).at(0).toString(), QStringLiteral("max_turn_requests"));
+    QCOMPARE(stopped.at(2).at(0).toString(), QStringLiteral("refusal"));
+
+    // Normal stopReasons stay quiet.
+    const int normalId = s.prompt(QStringLiteral("ok"));
+    s.push(kBlueText);
+    s.endPrompt(normalId, "end_turn");
+    QTRY_VERIFY(!s.model->isProcessing());
+    QCOMPARE(stopped.count(), 3);
+}
+
+void TestAcpAgyWire::turnUsageAndCachedTokens_preservedAcrossUpdates()
+{
+    Session s;
+    QObject::connect(&s.conn, &AcpConnection::usageUpdated, s.model.get(), &AcpSessionModel::onUsageUpdated);
+    QObject::connect(&s.conn, &AcpConnection::usageReplaced, s.model.get(), &AcpSessionModel::onUsageReplaced);
+
+    const int id = s.prompt(QStringLiteral("hi"));
+    s.push(R"({"sessionUpdate":"usage_update","used":45000,"size":1000000,"_meta":{"antigravity":{"turnUsage":{"inputTokens":12000,"outputTokens":850,"cachedReadTokens":9500,"cachedWriteTokens":400,"thoughtTokens":320,"totalTokens":12850}}}})");
+    QVERIFY(s.model->usage().has_value());
+    QCOMPARE(s.model->usage()->totalTokens, std::optional<int>(45000));
+    QCOMPARE(s.model->usage()->maxTokens, std::optional<int>(1000000));
+    QCOMPARE(s.model->usage()->inputTokens, std::optional<int>(12000));
+    QCOMPARE(s.model->usage()->outputTokens, std::optional<int>(850));
+    QCOMPARE(s.model->usage()->cachedReadTokens, std::optional<int>(9500));
+    QCOMPARE(s.model->usage()->cachedWriteTokens, std::optional<int>(400));
+    QCOMPARE(s.model->usage()->thoughtTokens, std::optional<int>(320));
+
+    // A follow-up context-only usage_update preserves the last turn breakdown.
+    s.push(R"({"sessionUpdate":"usage_update","used":46000,"size":1000000})");
+    QCOMPARE(s.model->usage()->totalTokens, std::optional<int>(46000));
+    QCOMPARE(s.model->usage()->cachedReadTokens, std::optional<int>(9500));
+    QCOMPARE(s.model->usage()->thoughtTokens, std::optional<int>(320));
+
+    s.endPrompt(id);
+    QTRY_VERIFY(!s.model->isProcessing());
+
+    // Persists and reloads cleanly.
+    const QJsonObject hist = s.model->toHistoryJson();
+    const QJsonObject uo = hist.value(QStringLiteral("usage")).toObject();
+    QCOMPARE(uo.value(QStringLiteral("cachedReadTokens")).toInt(), 9500);
+    QCOMPARE(uo.value(QStringLiteral("cachedWriteTokens")).toInt(), 400);
+    QCOMPARE(uo.value(QStringLiteral("thoughtTokens")).toInt(), 320);
+}
+
+void TestAcpAgyWire::permissionPrompt_rendersDiffAndEnrichedTitle()
+{
+    Session s;
+    std::optional<AcpProtocol::AcpPermissionRequest> asked;
+    QObject::connect(&s.conn, &AcpConnection::permissionRequested,
+                     [&asked](const AcpProtocol::AcpPermissionRequest &r) { asked = r; });
+
+    const char *kEditPerm = R"({"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"call_perm_edit","name":"edit_file","title":"File a.txt","kind":"edit","locations":[{"path":"/D:/w/a.txt"}],"rawInput":{"Path":"D:\\w\\a.txt"},"content":[{"type":"diff","path":"/D:/w/a.txt","oldText":"alpha\n","newText":"beta\n"}]},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}})";
+    s.prompt(QStringLiteral("edit file"));
+    s.channel->pushStdout(QByteArray(kEditPerm) + '\n');
+
+    QVERIFY(asked.has_value());
+    QCOMPARE(asked->toolName, QStringLiteral("edit_file"));
+    QCOMPARE(asked->toolKind, QStringLiteral("edit"));
+    QCOMPARE(asked->content.size(), 1);
+    QCOMPARE(asked->content.first().toObject().value(QStringLiteral("path")).toString(),
+             QStringLiteral("D:/w/a.txt"));
+
+    AcpPermissionPrompt prompt(*asked);
+    const auto *titleLbl = prompt.findChild<QLabel *>(QStringLiteral("permissionTitle"));
+    QVERIFY(titleLbl);
+    QCOMPARE(titleLbl->text(), QStringLiteral("Edit: D:/w/a.txt"));
+
+    const auto *diffView = prompt.findChild<QTextBrowser *>(QStringLiteral("permissionDiffPreview"));
+    QVERIFY(diffView);
+    QVERIFY(diffView->toPlainText().contains(QStringLiteral("D:/w/a.txt")));
+    QVERIFY(diffView->toPlainText().contains(QStringLiteral("alpha")));
+    QVERIFY(diffView->toPlainText().contains(QStringLiteral("beta")));
+}
+
+void TestAcpAgyWire::toolCard_rendersResourceLinkAndFormattedTitlesAndPendingAskQuestion()
+{
+    // 1. Wrapped resource_link (agy MCP large output offload) renders as link, not raw JSON.
+    AcpProtocol::AcpToolCall linkTc;
+    linkTc.id = QStringLiteral("call_link");
+    linkTc.name = QStringLiteral("mcp_tool");
+    linkTc.title = QStringLiteral("Run mcp_tool");
+    linkTc.status = QStringLiteral("completed");
+    linkTc.content = QJsonArray{
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("content")},
+                    {QStringLiteral("content"),
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("resource_link")},
+                                 {QStringLiteral("uri"), QStringLiteral("file:///D:/tmp/out.txt")},
+                                 {QStringLiteral("name"), QStringLiteral("mcp_tool_output")},
+                                 {QStringLiteral("title"), QStringLiteral("Output stored at D:/tmp/out.txt")}}}}};
+    AcpToolCallCard linkCard(linkTc);
+    linkCard.setCollapsed(false);
+    const auto *body = linkCard.findChild<QTextBrowser *>();
+    QVERIFY(body);
+    QVERIFY(body->toHtml().contains(QStringLiteral("file:///D:/tmp/out.txt")));
+    QVERIFY(body->toPlainText().contains(QStringLiteral("Output stored at D:/tmp/out.txt")));
+    QVERIFY(!body->toPlainText().contains(QStringLiteral("\"resource_link\"")));
+
+    // 2. agy stepview pre-formatted titles do not prepend snake_case tool names.
+    AcpProtocol::AcpToolCall grepTc;
+    grepTc.name = QStringLiteral("grep_search");
+    grepTc.title = QStringLiteral("Grep \"foo\" in src");
+    grepTc.kind = QStringLiteral("search");
+    QCOMPARE(AcpToolCallCard::enrichedTitle(grepTc), QStringLiteral("Grep \"foo\" in src"));
+
+    AcpProtocol::AcpToolCall dirTc;
+    dirTc.name = QStringLiteral("list_dir");
+    dirTc.title = QStringLiteral("Directory src");
+    dirTc.kind = QStringLiteral("read");
+    QCOMPARE(AcpToolCallCard::enrichedTitle(dirTc), QStringLiteral("Directory src"));
+
+    AcpProtocol::AcpToolCall webTc;
+    webTc.name = QStringLiteral("search_web");
+    webTc.title = QStringLiteral("\"qt docs\" on Web");
+    webTc.kind = QStringLiteral("fetch");
+    QCOMPARE(AcpToolCallCard::enrichedTitle(webTc), QStringLiteral("\"qt docs\" on Web"));
+
+    // Bare "File" placeholder resolves to Read: <path>.
+    AcpProtocol::AcpToolCall bareFileTc;
+    bareFileTc.name = QStringLiteral("read_file");
+    bareFileTc.title = QStringLiteral("File");
+    bareFileTc.kind = QStringLiteral("read");
+    bareFileTc.rawInput = QJsonObject{{QStringLiteral("path"), QStringLiteral("D:/w/a.txt")}};
+    QCOMPARE(AcpToolCallCard::enrichedTitle(bareFileTc), QStringLiteral("Read: D:/w/a.txt"));
+
+    // 3. Pending ask_question shows waiting glyph instead of spinning gear, and
+    // AcpSessionView reports isWaitingForUser() once the turn ends.
+    Session s;
+    AcpSessionView view(s.model.get(), &s.conn, nullptr);
+    const int id = s.prompt(QStringLiteral("ask me"));
+    s.push(kAskStart);
+    s.push(kAskPending);
+    s.push(kAskText);
+    QVERIFY(!view.isWaitingForUser()); // still mid-turn
+    s.endPrompt(id);
+    QTRY_VERIFY(!s.model->isProcessing());
+    QVERIFY(view.isWaitingForUser());
+
+    AcpToolCallCard askCard(s.call("call_ask"));
+    bool hasWaitingGlyph = false;
+    for (const QLabel *lbl : askCard.findChildren<QLabel *>()) {
+        if (lbl->text() == QStringLiteral("⏳"))
+            hasWaitingGlyph = true;
+    }
+    QVERIFY(hasWaitingGlyph);
+
+    // Embedded resource + audio in contentBlockToChunkText.
+    QCOMPARE(AcpProtocol::contentBlockToChunkText(obj(R"({"type":"resource","resource":{"uri":"file:///x","text":"hello"}})")),
+             QStringLiteral("hello"));
+    QCOMPARE(AcpProtocol::contentBlockToChunkText(obj(R"({"type":"audio","mimeType":"audio/wav"})")),
+             QStringLiteral("[audio]"));
+}
+
+void TestAcpAgyWire::locationsOnlyUpdate_injectsPath()
+{
+    Session s;
+    const int id = s.prompt(QStringLiteral("read"));
+    s.push(R"({"sessionUpdate":"tool_call","toolCallId":"call_loc","name":"read_file","status":"in_progress","kind":"read","title":"File"})");
+    s.push(R"({"sessionUpdate":"tool_call_update","toolCallId":"call_loc","status":"completed","locations":[{"path":"/D:/w/only_loc.txt"}]})");
+    s.endPrompt(id);
+    QCOMPARE(s.call("call_loc").rawInput.value(QStringLiteral("path")).toString(),
+             QStringLiteral("D:/w/only_loc.txt"));
+    QCOMPARE(AcpToolCallCard::enrichedTitle(s.call("call_loc")),
+             QStringLiteral("Read: D:/w/only_loc.txt"));
+}
+
+void TestAcpAgyWire::planWidget_handlesSkippedAndFailedSteps()
+{
+    const auto plan = AcpProtocol::antigravityPlanFromToolCall(
+        QStringLiteral("update_steps"),
+        obj(R"({"steps":[{"status":"done","title":"Step 1"},{"status":"skipped","title":"Step 2"},{"status":"failed","title":"Step 3"}]})"));
+    QVERIFY(plan.has_value());
+    QCOMPARE(plan->size(), 3);
+    QCOMPARE(plan->at(0).status, QStringLiteral("completed"));
+    QCOMPARE(plan->at(1).status, QStringLiteral("skipped"));
+    QCOMPARE(plan->at(2).status, QStringLiteral("failed"));
+
+    AcpPlanWidget widget;
+    widget.setEntries(*plan);
+    widget.setAgentIdle(true);
+
+    // No pending/in_progress steps left -> Resume button stays hidden.
+    const auto *resumeBtn = widget.findChild<QPushButton *>();
+    QVERIFY(resumeBtn);
+    QVERIFY(resumeBtn->isHidden());
+
+    bool foundFailedBadge = false;
+    for (const QLabel *lbl : widget.findChildren<QLabel *>()) {
+        if (lbl->text().contains(QStringLiteral("1/3")) && lbl->text().contains(QStringLiteral("1 failed")))
+            foundFailedBadge = true;
+    }
+    QVERIFY(foundFailedBadge);
+
+    // With a pending step alongside a skipped step, Resume shows and omits the skipped one.
+    QList<AcpProtocol::AcpPlanEntry> mixed = *plan;
+    mixed.append({QStringLiteral("Step 4"), QStringLiteral("pending")});
+    widget.setEntries(mixed);
+    QVERIFY(!resumeBtn->isHidden());
+    QString resumedPrompt;
+    QObject::connect(&widget, &AcpPlanWidget::resumeRequested,
+                     [&resumedPrompt](const QString &p) { resumedPrompt = p; });
+    resumeBtn->click();
+    QVERIFY(resumedPrompt.contains(QStringLiteral("Step 4")));
+    QVERIFY(!resumedPrompt.contains(QStringLiteral("Step 2")));
+}
+
+void TestAcpAgyWire::configOptions_descriptionsAndDynamicModes()
+{
+    Session s;
+    QObject::connect(&s.conn, &AcpConnection::configOptionsUpdated,
+                     s.model.get(), &AcpSessionModel::onConfigOptionsUpdated);
+    AcpSessionView view(s.model.get(), &s.conn, nullptr);
+
+    s.push(R"({"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","name":"Mode","currentValue":"auto","options":[{"value":"ask","name":"Ask","description":"Prompt before edits"},{"value":"auto","name":"Auto","description":"Auto-approve safe edits"}]}]})");
+
+    QCOMPARE(s.model->availableModes().size(), 2);
+    QCOMPARE(s.model->availableModes().at(1).id, QStringLiteral("auto"));
+    QCOMPARE(s.model->availableModes().at(1).description, QStringLiteral("Auto-approve safe edits"));
+    QCOMPARE(s.model->currentModeId(), QStringLiteral("auto"));
+
+    const auto *modeCombo = view.findChild<QComboBox *>(QStringLiteral("chatMode"));
+    QVERIFY(modeCombo);
+    QCOMPARE(modeCombo->count(), 2);
+    QCOMPARE(modeCombo->itemData(1, Qt::ToolTipRole).toString(), QStringLiteral("Auto-approve safe edits"));
+}
+
+void TestAcpAgyWire::authLogoutTierAndEagerMcp()
+{
+    const char *kAgyInitWithAuth = R"({"protocolVersion":1,"authMethods":[{"id":"oauth-personal","name":"Continue with Google","description":"Sign in in your browser"},{"id":"terminal-login","name":"Terminal login","type":"terminal","args":["acp","--login"]}],"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{},"list":{}},"auth":{"logout":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true},"autoReview":true}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.0"}})";
+
+    const auto caps = AcpProtocol::parseAgentCapabilities(obj(kAgyInitWithAuth));
+    QVERIFY(caps.authLogout);
+    QVERIFY(caps.antigravityTier);
+    QVERIFY(caps.antigravityAutoReview);
+
+    const auto methods = AcpProtocol::parseAuthMethods(obj(kAgyInitWithAuth));
+    QCOMPARE(methods.size(), 2);
+    QVERIFY(methods.at(0).isRpcAuthenticable());
+    QVERIFY(!methods.at(1).isRpcAuthenticable());
+
+    // Eager MCP servers are included in session/new _meta.antigravity.
+    const QJsonObject newParams = sessionNewParams(kAgyInitWithAuth, true);
+    const QJsonArray eager = newParams.value(QStringLiteral("_meta")).toObject()
+                                 .value(QStringLiteral("antigravity")).toObject()
+                                 .value(QStringLiteral("eagerMcpServers")).toArray();
+    QCOMPARE(eager.size(), 1);
+    QCOMPARE(eager.first().toString(), QStringLiteral("grill_me"));
+
+    // Authenticate -> auto-retries session/new -> parses tier -> logout clears session.
+    AcpConnection conn;
+    auto *channel = new RecordingChannel(&conn);
+    conn.attachChannelForTest(channel);
+    channel->start();
+    channel->emitStarted();
+    const QJsonObject initReq = QJsonDocument::fromJson(channel->written.split('\n').value(0)).object();
+    channel->written.clear();
+    channel->pushStdout(QByteArrayLiteral(R"({"jsonrpc":"2.0","id":)")
+                        + QByteArray::number(initReq.value(QStringLiteral("id")).toInt())
+                        + QByteArrayLiteral(R"(,"result":)") + QByteArray(kAgyInitWithAuth) + "}\n");
+    QVERIFY(conn.preferredRpcAuthMethod().has_value());
+    QCOMPARE(conn.preferredRpcAuthMethod()->id, QStringLiteral("oauth-personal"));
+
+    // Simulate unauthenticated error on first session/new.
+    const QJsonObject firstNew = QJsonDocument::fromJson(channel->written.trimmed().split('\n').last()).object();
+    QCOMPARE(firstNew.value(QStringLiteral("method")).toString(), QStringLiteral("session/new"));
+    channel->written.clear();
+    channel->pushStdout(QByteArrayLiteral(R"({"jsonrpc":"2.0","id":)")
+                        + QByteArray::number(firstNew.value(QStringLiteral("id")).toInt())
+                        + QByteArrayLiteral(R"(,"error":{"code":-32000,"message":"Authentication required"}})") + '\n');
+    QVERIFY(conn.sessionId().isEmpty());
+
+    // Trigger authenticate("oauth-personal").
+    QSignalSpy authDone(&conn, &AcpConnection::authenticationFinished);
+    conn.authenticate(QStringLiteral("oauth-personal"));
+    const QJsonObject authReq = QJsonDocument::fromJson(channel->written.trimmed().split('\n').last()).object();
+    QCOMPARE(authReq.value(QStringLiteral("method")).toString(), QStringLiteral("authenticate"));
+    QCOMPARE(authReq.value(QStringLiteral("params")).toObject().value(QStringLiteral("methodId")).toString(),
+             QStringLiteral("oauth-personal"));
+    channel->written.clear();
+    channel->pushStdout(QByteArrayLiteral(R"({"jsonrpc":"2.0","id":)")
+                        + QByteArray::number(authReq.value(QStringLiteral("id")).toInt())
+                        + QByteArrayLiteral(R"(,"result":{}})") + '\n');
+    QCOMPARE(authDone.count(), 1);
+    QVERIFY(authDone.at(0).at(0).toBool());
+
+    // session/new was automatically retried; answer with tier info.
+    const QJsonObject retryNew = QJsonDocument::fromJson(channel->written.trimmed().split('\n').last()).object();
+    QCOMPARE(retryNew.value(QStringLiteral("method")).toString(), QStringLiteral("session/new"));
+    channel->written.clear();
+    channel->pushStdout(QByteArrayLiteral(R"({"jsonrpc":"2.0","id":)")
+                        + QByteArray::number(retryNew.value(QStringLiteral("id")).toInt())
+                        + QByteArrayLiteral(R"(,"result":{"sessionId":"s_auth","_meta":{"antigravity":{"tier":{"id":"pro","name":"Google AI Pro","upgradeUri":"https://one.google.com"}}}}})") + '\n');
+    QCOMPARE(conn.sessionId(), QStringLiteral("s_auth"));
+    QVERIFY(conn.tierInfo().has_value());
+    QCOMPARE(conn.tierInfo()->name, QStringLiteral("Google AI Pro"));
+
+    // Logout sends RPC and clears sessionId.
+    QSignalSpy logoutDone(&conn, &AcpConnection::logoutFinished);
+    conn.logout();
+    const QJsonObject logoutReq = QJsonDocument::fromJson(channel->written.trimmed().split('\n').last()).object();
+    QCOMPARE(logoutReq.value(QStringLiteral("method")).toString(), QStringLiteral("logout"));
+    channel->pushStdout(QByteArrayLiteral(R"({"jsonrpc":"2.0","id":)")
+                        + QByteArray::number(logoutReq.value(QStringLiteral("id")).toInt())
+                        + QByteArrayLiteral(R"(,"result":{}})") + '\n');
+    QCOMPARE(logoutDone.count(), 1);
+    QVERIFY(logoutDone.at(0).at(0).toBool());
+    QVERIFY(conn.sessionId().isEmpty());
+}
+
+void TestAcpAgyWire::backgroundTasksStrip_showsAgyWorkflowAndScheduleAndClaudeStop()
+{
+    Session s;
+    QObject::connect(&s.conn, &AcpConnection::asyncTasksChanged,
+                     s.model.get(), &AcpSessionModel::onAsyncTasksChanged);
+    AcpSessionView view(s.model.get(), &s.conn, nullptr);
+
+    auto *strip = view.findChild<AcpBackgroundTasksStrip *>(QStringLiteral("acpBackgroundTasksStrip"));
+    QVERIFY(strip);
+    QVERIFY(strip->isHidden());
+
+    // 1. agy background run_workflow stays in_progress past end_turn -> strip shows it with title & timestamp.
+    const int id = s.prompt(QStringLiteral("run workflow"));
+    s.push(R"({"sessionUpdate":"tool_call","toolCallId":"call_wf","name":"run_workflow","status":"in_progress","kind":"other","title":"Run run_workflow","rawInput":{"Description":"Lift and verify all 28 remaining < c076 UI packs","WaitMsBeforeAsync":0}})");
+    s.endPrompt(id);
+    QTRY_VERIFY(!s.model->isProcessing());
+
+    QVERIFY(!strip->isHidden());
+    QCOMPARE(strip->items().size(), 1);
+    QCOMPARE(strip->items().first().title, QStringLiteral("Workflow: Lift and verify all 28 remaining < c076 UI packs"));
+    QCOMPARE(strip->items().first().statusText, QStringLiteral("running"));
+    QVERIFY(!strip->items().first().timeLabel.isEmpty());
+    QVERIFY(!strip->items().first().canStop); // agy has no per-task stop RPC
+
+    // 2. agy schedule cron also surfaces in the same strip.
+    s.push(R"({"sessionUpdate":"tool_call_update","toolCallId":"call_sched","name":"schedule","status":"completed","rawInput":{"CronExpression":"*/5 * * * *","Prompt":"Check queue"},"rawOutput":{"output":"TaskId: cron_42"}})");
+    QCOMPARE(strip->items().size(), 2);
+    QCOMPARE(strip->items().at(1).kind, AcpBackgroundTasksStrip::Item::Kind::Scheduled);
+    QCOMPARE(strip->items().at(1).title, QStringLiteral("Check queue"));
+
+    // 3. When run_workflow completes and cron is killed, the strip hides again.
+    s.push(R"({"sessionUpdate":"tool_call_update","toolCallId":"call_wf","name":"run_workflow","status":"completed"})");
+    QCOMPARE(strip->items().size(), 1);
+    s.push(R"({"sessionUpdate":"tool_call_update","toolCallId":"call_kill","name":"manage_task","status":"completed","rawInput":{"Action":"kill","TaskId":"cron_42"}})");
+    QVERIFY(strip->items().isEmpty());
+    QVERIFY(strip->isHidden());
+
+    // 4. Multi-agent compatibility: Claude Code stoppable AIR task shows Stop button and emits stopRequested.
+    AcpBackgroundTasksStrip standalone;
+    AcpBackgroundTasksStrip::Item claudeItem;
+    claudeItem.kind = AcpBackgroundTasksStrip::Item::Kind::Running;
+    claudeItem.id = QStringLiteral("t_claude");
+    claudeItem.stopTaskId = QStringLiteral("t_claude");
+    claudeItem.title = QStringLiteral("npm test");
+    claudeItem.statusText = QStringLiteral("running");
+    claudeItem.canStop = true;
+    standalone.setItems({claudeItem});
+    QVERIFY(!standalone.isHidden());
+    QSignalSpy stopSpy(&standalone, &AcpBackgroundTasksStrip::stopRequested);
+    auto *stopBtn = standalone.findChild<QToolButton *>(QStringLiteral("bgTaskStop"));
+    QVERIFY(stopBtn);
+    stopBtn->click();
+    QCOMPARE(stopSpy.count(), 1);
+    QCOMPARE(stopSpy.at(0).at(0).toString(), QStringLiteral("t_claude"));
 }
 
 QTEST_MAIN(TestAcpAgyWire)

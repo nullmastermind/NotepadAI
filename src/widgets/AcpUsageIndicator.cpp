@@ -20,7 +20,9 @@
 
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLocale>
 #include <QProgressBar>
+#include <QStringList>
 #include <QStyle>
 
 namespace {
@@ -75,9 +77,18 @@ QString AcpUsageIndicator::formatThousands(int value)
 
 void AcpUsageIndicator::setUsage(const std::optional<AcpProtocol::AcpUsage> &usage)
 {
+    auto applyTooltip = [this](const QString &tip) {
+        setToolTip(tip);
+        m_label->setToolTip(tip);
+        m_bar->setToolTip(tip);
+        m_percentLabel->setToolTip(tip);
+    };
+
     if (!usage.has_value()) {
         m_label->hide();
         m_bar->hide();
+        m_percentLabel->hide();
+        applyTooltip(QString());
         return;
     }
 
@@ -104,6 +115,7 @@ void AcpUsageIndicator::setUsage(const std::optional<AcpProtocol::AcpUsage> &usa
         m_label->hide();
     }
 
+    int pct = -1;
     if (u.maxTokens.has_value() && *u.maxTokens > 0 && total.has_value()) {
         const int used = *total;
         const int maxTok = *u.maxTokens;
@@ -121,11 +133,37 @@ void AcpUsageIndicator::setUsage(const std::optional<AcpProtocol::AcpUsage> &usa
         m_bar->style()->unpolish(m_bar);
         m_bar->style()->polish(m_bar);
         m_bar->show();
-        const int pct = static_cast<int>(frac * 100.0);
+        pct = static_cast<int>(frac * 100.0);
         m_percentLabel->setText(QString::number(pct) + QStringLiteral("%"));
         m_percentLabel->show();
     } else {
         m_bar->hide();
         m_percentLabel->hide();
     }
+
+    // Build detailed hover tooltip with context occupancy and turn breakdown.
+    const QLocale loc;
+    QStringList tipLines;
+    if (total.has_value() && u.maxTokens.has_value() && *u.maxTokens > 0) {
+        tipLines.append(tr("Context: %1 / %2 (%3%)")
+                            .arg(loc.toString(*total), loc.toString(*u.maxTokens))
+                            .arg(pct));
+    } else if (total.has_value()) {
+        tipLines.append(tr("Tokens: %1").arg(loc.toString(*total)));
+    }
+    if (u.inputTokens.has_value())
+        tipLines.append(tr("Input: %1").arg(loc.toString(*u.inputTokens)));
+    if (u.outputTokens.has_value())
+        tipLines.append(tr("Output: %1").arg(loc.toString(*u.outputTokens)));
+    if (u.cachedReadTokens.has_value() && *u.cachedReadTokens > 0)
+        tipLines.append(tr("Cached read: %1").arg(loc.toString(*u.cachedReadTokens)));
+    if (u.cachedWriteTokens.has_value() && *u.cachedWriteTokens > 0)
+        tipLines.append(tr("Cached write: %1").arg(loc.toString(*u.cachedWriteTokens)));
+    if (u.thoughtTokens.has_value() && *u.thoughtTokens > 0)
+        tipLines.append(tr("Thought: %1").arg(loc.toString(*u.thoughtTokens)));
+    if (u.costAmount.has_value()) {
+        const QString currency = u.costCurrency.value_or(QStringLiteral("USD"));
+        tipLines.append(tr("Cost: %1 %2").arg(QString::number(*u.costAmount, 'f', 4), currency));
+    }
+    applyTooltip(tipLines.join(QLatin1Char('\n')));
 }

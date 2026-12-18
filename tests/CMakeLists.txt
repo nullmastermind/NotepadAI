@@ -830,6 +830,8 @@ set(ACP_SESSION_VIEW_DEPS
     ${CMAKE_SOURCE_DIR}/src/AcpPrewalk.h
     ${CMAKE_SOURCE_DIR}/src/AcpPromptQueue.cpp
     ${CMAKE_SOURCE_DIR}/src/AcpPromptQueue.h
+    ${CMAKE_SOURCE_DIR}/src/widgets/AcpBackgroundTasksStrip.cpp
+    ${CMAKE_SOURCE_DIR}/src/widgets/AcpBackgroundTasksStrip.h
     ${CMAKE_SOURCE_DIR}/src/widgets/AcpPromptQueueStrip.cpp
     ${CMAKE_SOURCE_DIR}/src/widgets/AcpPromptQueueStrip.h
     ${CMAKE_SOURCE_DIR}/src/ai/PromptImprover.cpp

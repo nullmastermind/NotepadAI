@@ -522,6 +522,8 @@ qt_add_executable(NotepadAI
 	widgets/AcpPermissionPrompt.h
 	widgets/AcpPlanWidget.cpp
 	widgets/AcpPlanWidget.h
+	widgets/AcpBackgroundTasksStrip.cpp
+	widgets/AcpBackgroundTasksStrip.h
 	widgets/AcpPromptQueueStrip.cpp
 	widgets/AcpPromptQueueStrip.h
 	widgets/AcpSessionView.cpp

@@ -161,6 +161,9 @@ public:
     // Live background tasks (Claude Code async tasks). Independent of
     // isProcessing: the turn that spawned them has usually already ended.
     int backgroundTaskCount() const { return m_backgroundTaskCount; }
+    // Live background-running tool calls in start order (O(K log K) over active
+    // background sets only — never scans the full tool-call history).
+    QVector<AcpProtocol::AcpToolCall> backgroundRunningToolCalls() const;
     bool isEmpty() const { return m_messages.isEmpty() && m_toolCalls.isEmpty(); }
 
     const QVector<AcpMessage> &messages() const { return m_messages; }

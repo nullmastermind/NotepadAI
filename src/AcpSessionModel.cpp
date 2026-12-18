@@ -30,6 +30,7 @@
 #include <QLoggingCategory>
 #include <QMetaObject>
 #include <QTimer>
+#include <algorithm>
 #include <utility>
 
 #include "AcpHistoryStore.h"
@@ -74,6 +75,12 @@ QJsonObject usageToJson(const AcpUsage &u)
                u.inputTokens.has_value() ? QJsonValue(*u.inputTokens) : QJsonValue());
     obj.insert(QStringLiteral("outputTokens"),
                u.outputTokens.has_value() ? QJsonValue(*u.outputTokens) : QJsonValue());
+    if (u.cachedReadTokens.has_value())
+        obj.insert(QStringLiteral("cachedReadTokens"), *u.cachedReadTokens);
+    if (u.cachedWriteTokens.has_value())
+        obj.insert(QStringLiteral("cachedWriteTokens"), *u.cachedWriteTokens);
+    if (u.thoughtTokens.has_value())
+        obj.insert(QStringLiteral("thoughtTokens"), *u.thoughtTokens);
     obj.insert(QStringLiteral("totalTokens"),
                u.totalTokens.has_value() ? QJsonValue(*u.totalTokens) : QJsonValue());
     obj.insert(QStringLiteral("maxTokens"),
@@ -95,6 +102,18 @@ AcpUsage usageFromJson(const QJsonObject &obj)
     const auto out = obj.value(QStringLiteral("outputTokens"));
     if (out.isDouble()) {
         u.outputTokens = out.toInt();
+    }
+    const auto cr = obj.value(QStringLiteral("cachedReadTokens"));
+    if (cr.isDouble()) {
+        u.cachedReadTokens = cr.toInt();
+    }
+    const auto cw = obj.value(QStringLiteral("cachedWriteTokens"));
+    if (cw.isDouble()) {
+        u.cachedWriteTokens = cw.toInt();
+    }
+    const auto th = obj.value(QStringLiteral("thoughtTokens"));
+    if (th.isDouble()) {
+        u.thoughtTokens = th.toInt();
     }
     const auto tot = obj.value(QStringLiteral("totalTokens"));
     if (tot.isDouble()) {
@@ -147,8 +166,12 @@ QJsonObject agentMetaToJson(const QList<AcpCommandInfo> &commands, bool advertis
     QJsonArray optArr;
     for (const AcpConfigOption &opt : options) {
         QJsonArray choices;
-        for (const AcpConfigOptionChoice &ch : opt.options)
-            choices.append(QJsonObject{{QStringLiteral("value"), ch.value}, {QStringLiteral("name"), ch.name}});
+        for (const AcpConfigOptionChoice &ch : opt.options) {
+            QJsonObject cho{{QStringLiteral("value"), ch.value}, {QStringLiteral("name"), ch.name}};
+            if (!ch.description.isEmpty())
+                cho.insert(QStringLiteral("description"), ch.description);
+            choices.append(cho);
+        }
         QJsonObject o;
         o.insert(QStringLiteral("id"), opt.id);
         o.insert(QStringLiteral("name"), opt.name);
@@ -363,6 +386,7 @@ void AcpSessionModel::loadFromDisk()
                 AcpConfigOptionChoice ch;
                 ch.value = co.value(QStringLiteral("value")).toString();
                 ch.name = co.value(QStringLiteral("name")).toString();
+                ch.description = co.value(QStringLiteral("description")).toString();
                 if (!ch.value.isEmpty())
                     opt.options.append(ch);
             }
@@ -957,6 +981,29 @@ void AcpSessionModel::settleAsyncSubagents()
     }
 }
 
+QVector<AcpProtocol::AcpToolCall> AcpSessionModel::backgroundRunningToolCalls() const
+{
+    QSet<QString> ids = m_backgroundToolCallIds;
+    ids.unite(m_liveAsyncSubagents);
+    ids.unite(m_leftRunningToolCallIds);
+    if (ids.isEmpty())
+        return {};
+
+    QVector<AcpProtocol::AcpToolCall> out;
+    out.reserve(ids.size());
+    for (const QString &id : std::as_const(ids)) {
+        const auto it = m_toolCalls.constFind(id);
+        if (it != m_toolCalls.constEnd() && it.value().backgroundRunning)
+            out.append(it.value());
+    }
+    std::sort(out.begin(), out.end(), [](const AcpProtocol::AcpToolCall &a, const AcpProtocol::AcpToolCall &b) {
+        if (a.startedAtMs != b.startedAtMs)
+            return a.startedAtMs < b.startedAtMs;
+        return a.id < b.id;
+    });
+    return out;
+}
+
 void AcpSessionModel::onToolCallReceived(const AcpToolCall &tc)
 {
     // A re-sent tool_call without the meta keeps the attribution (and the
@@ -1049,7 +1096,7 @@ void AcpSessionModel::onToolCallUpdated(const AcpToolCallUpdate &update)
         if (update.rawInput.has_value()) {
             tc.rawInput = *update.rawInput;
         }
-        AcpProtocol::injectToolCallPath(tc.rawInput, QJsonArray{});
+        AcpProtocol::injectToolCallPath(tc.rawInput, update.locations.value_or(QJsonArray{}));
         if (update.rawOutput.has_value()) {
             tc.rawOutput = *update.rawOutput;
         }
@@ -1108,7 +1155,7 @@ void AcpSessionModel::onToolCallUpdated(const AcpToolCallUpdate &update)
         if (update.rawInput.has_value()) {
             it.value().rawInput = *update.rawInput;
         }
-        AcpProtocol::injectToolCallPath(it.value().rawInput, QJsonArray{});
+        AcpProtocol::injectToolCallPath(it.value().rawInput, update.locations.value_or(QJsonArray{}));
         if (update.rawOutput.has_value()) {
             it.value().rawOutput = *update.rawOutput;
         }
@@ -1180,6 +1227,13 @@ void AcpSessionModel::onConfigOptionsUpdated(const QList<AcpConfigOption> &optio
             const QString v = opt.currentValue.toString();
             if (!v.isEmpty()) m_currentModelId = v;
         } else if (opt.id == QLatin1String("mode")) {
+            if (!opt.options.isEmpty()) {
+                QList<AcpModeInfo> modes;
+                modes.reserve(opt.options.size());
+                for (const auto &ch : opt.options)
+                    modes.append({ch.value, ch.name, ch.description});
+                m_availableModes = std::move(modes);
+            }
             const QString v = opt.currentValue.toString();
             if (!v.isEmpty() && v != m_currentModeId) {
                 m_currentModeId = v;
@@ -1205,8 +1259,11 @@ void AcpSessionModel::onUsageUpdated(const AcpUsage &usage)
     const bool turnAccountingOnly = !usage.maxTokens.has_value();
     const bool contextOccupancyKnown = merged.maxTokens.has_value() && *merged.maxTokens > 0
         && merged.totalTokens.has_value();
-    if (usage.inputTokens.has_value())  merged.inputTokens  = usage.inputTokens;
-    if (usage.outputTokens.has_value()) merged.outputTokens = usage.outputTokens;
+    if (usage.inputTokens.has_value())       merged.inputTokens       = usage.inputTokens;
+    if (usage.outputTokens.has_value())      merged.outputTokens      = usage.outputTokens;
+    if (usage.cachedReadTokens.has_value())  merged.cachedReadTokens  = usage.cachedReadTokens;
+    if (usage.cachedWriteTokens.has_value()) merged.cachedWriteTokens = usage.cachedWriteTokens;
+    if (usage.thoughtTokens.has_value())     merged.thoughtTokens     = usage.thoughtTokens;
     if (usage.totalTokens.has_value() && !(turnAccountingOnly && contextOccupancyKnown))
         merged.totalTokens = usage.totalTokens;
     if (usage.maxTokens.has_value())    merged.maxTokens    = usage.maxTokens;
@@ -1232,7 +1289,18 @@ void AcpSessionModel::onUsageReplaced(const AcpUsage &usage)
         && m_usage->maxTokens == usage.maxTokens) {
         return;
     }
-    m_usage = usage;
+    AcpUsage next = usage;
+    // Preserve last-known turn token breakdown when an authoritative context
+    // usage_update omits per-turn counters (unless the session was reset to 0).
+    const bool cleared = next.totalTokens.has_value() && *next.totalTokens == 0;
+    if (!cleared && m_usage.has_value()) {
+        if (!next.inputTokens.has_value())       next.inputTokens       = m_usage->inputTokens;
+        if (!next.outputTokens.has_value())      next.outputTokens      = m_usage->outputTokens;
+        if (!next.cachedReadTokens.has_value())  next.cachedReadTokens  = m_usage->cachedReadTokens;
+        if (!next.cachedWriteTokens.has_value()) next.cachedWriteTokens = m_usage->cachedWriteTokens;
+        if (!next.thoughtTokens.has_value())     next.thoughtTokens     = m_usage->thoughtTokens;
+    }
+    m_usage = next;
     emit usageChanged();
     schedulePersistIfNeeded();
 }
