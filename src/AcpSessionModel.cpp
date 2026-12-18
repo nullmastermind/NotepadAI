@@ -195,6 +195,103 @@ QJsonObject agentMetaToJson(const QList<AcpCommandInfo> &commands, bool advertis
     return meta;
 }
 
+QJsonObject messageToJson(const AcpMessage &m)
+{
+    QJsonObject mo;
+    mo.insert(QStringLiteral("role"), m.role);
+    mo.insert(QStringLiteral("content"), contentBlocksToJson(m.content));
+    mo.insert(QStringLiteral("timestamp"), QJsonValue(static_cast<double>(m.timestamp)));
+    if (m.command.has_value()) {
+        mo.insert(QStringLiteral("command"), *m.command);
+    }
+    if (m.exitCode.has_value()) {
+        mo.insert(QStringLiteral("exitCode"), *m.exitCode);
+    }
+    if (m.fromGoalAgent) {
+        mo.insert(QStringLiteral("fromGoalAgent"), true);
+    }
+    if (m.fromGoalJudge) {
+        mo.insert(QStringLiteral("fromGoalJudge"), true);
+    }
+    if (!m.marker.isEmpty()) {
+        mo.insert(QStringLiteral("marker"), m.marker);
+    }
+    return mo;
+}
+
+AcpMessage messageFromJson(const QJsonObject &mo)
+{
+    AcpMessage msg;
+    msg.role = mo.value(QStringLiteral("role")).toString();
+    msg.content = contentBlocksFromJson(mo.value(QStringLiteral("content")).toArray());
+    msg.timestamp = static_cast<qint64>(mo.value(QStringLiteral("timestamp")).toDouble());
+    const QJsonValue cmd = mo.value(QStringLiteral("command"));
+    if (cmd.isString()) {
+        msg.command = cmd.toString();
+    }
+    const QJsonValue ec = mo.value(QStringLiteral("exitCode"));
+    if (ec.isDouble()) {
+        msg.exitCode = ec.toInt();
+    }
+    msg.fromGoalAgent = mo.value(QStringLiteral("fromGoalAgent")).toBool(false);
+    msg.fromGoalJudge = mo.value(QStringLiteral("fromGoalJudge")).toBool(false);
+    msg.marker = mo.value(QStringLiteral("marker")).toString();
+    return msg;
+}
+
+QJsonObject timelineEntryToJson(const AcpTimelineEntry &e)
+{
+    QJsonObject eo;
+    if (e.kind == AcpTimelineEntry::Kind::ToolCall) {
+        eo.insert(QStringLiteral("type"), QStringLiteral("tool_call"));
+        eo.insert(QStringLiteral("toolCallId"), e.toolCallId);
+    } else {
+        eo.insert(QStringLiteral("type"), QStringLiteral("message"));
+        eo.insert(QStringLiteral("messageIndex"), e.messageIndex);
+    }
+    return eo;
+}
+
+// The group of a tool-call entry is its call's; finishLoad fills it in.
+AcpTimelineEntry timelineEntryFromJson(const QJsonObject &eo)
+{
+    AcpTimelineEntry entry;
+    if (eo.value(QStringLiteral("type")).toString() == QLatin1String("tool_call")) {
+        entry.kind = AcpTimelineEntry::Kind::ToolCall;
+        entry.toolCallId = eo.value(QStringLiteral("toolCallId")).toString();
+    } else {
+        entry.kind = AcpTimelineEntry::Kind::Message;
+        entry.messageIndex = eo.value(QStringLiteral("messageIndex")).toInt(-1);
+    }
+    return entry;
+}
+
+QJsonValue usageJsonValue(const std::optional<AcpUsage> &usage)
+{
+    return usage.has_value() ? QJsonValue(usageToJson(*usage)) : QJsonValue();
+}
+
+// One journal record: compact JSON on one line.
+void appendJournalLine(QByteArray &out, const QJsonObject &record)
+{
+    out += QJsonDocument(record).toJson(QJsonDocument::Compact);
+    out += '\n';
+}
+
+// Places `value` at `index` of a vector rebuilt in order: replaces an existing
+// item, appends the next one; a gap means the journal does not fit its base.
+template <typename T>
+bool placeAt(QVector<T> &items, int index, T value)
+{
+    if (index < 0 || index > items.size())
+        return false;
+    if (index == items.size())
+        items.append(std::move(value));
+    else
+        items[index] = std::move(value);
+    return true;
+}
+
 } // namespace
 
 AcpSessionModel::AcpSessionModel(QString sessionId, QString projectId, QObject *parent)
@@ -211,6 +308,20 @@ AcpSessionModel::AcpSessionModel(QString sessionId,
     , m_projectId(std::move(projectId))
     , m_historyDirOverride(std::move(historyDirOverride))
 {
+    // History journal: what the view is told about is what changed on disk.
+    // Tracked only while journaling: a snapshot covers everything anyway.
+    connect(this, &AcpSessionModel::toolCallAddedOrUpdated, this, [this](const QString &id) {
+        if (m_historyStore && !m_snapshotDue)
+            m_dirtyToolCalls.insert(id);
+    });
+    connect(this, &AcpSessionModel::messageAppended, this, &AcpSessionModel::noteMessageChanged);
+    connect(this, &AcpSessionModel::thoughtAppended, this, &AcpSessionModel::noteMessageChanged);
+    connect(this, &AcpSessionModel::messageChunkAppended, this,
+            [this](int idx, const QString &) { noteMessageChanged(idx); });
+    connect(this, &AcpSessionModel::thoughtChunkAppended, this,
+            [this](int idx, const QString &) { noteMessageChanged(idx); });
+    connect(this, &AcpSessionModel::messageReplaced, this,
+            [this](int idx, const QString &) { noteMessageChanged(idx); });
     loadFromDisk();
 }
 
@@ -223,8 +334,24 @@ void AcpSessionModel::setHistoryStore(AcpHistoryStore *store)
 {
     if (m_historyStore && m_historyStore != store) {
         flushPendingPersist();
+        // Another store may write elsewhere: start it from a full snapshot.
+        if (store)
+            m_snapshotDue = true;
     }
     m_historyStore = store;
+}
+
+QJsonObject AcpSessionModel::historyFromDisk(const QString &historyDir, const QString &sessionId)
+{
+    const AcpSessionModel model(sessionId, QString(), historyDir);
+    return model.toHistoryJson();
+}
+
+void AcpSessionModel::noteMessageChanged(int idx)
+{
+    // Messages at or past the watermark are written as new ones anyway.
+    if (m_historyStore && !m_snapshotDue && idx >= 0 && idx < m_journalMessages)
+        m_dirtyMessages.insert(idx);
 }
 
 void AcpSessionModel::setAcpSessionId(const QString &id)
@@ -303,200 +430,300 @@ QString AcpSessionModel::resolveHistoryFilePath() const
            + QStringLiteral(".json");
 }
 
+QString AcpSessionModel::resolveJournalFilePath() const
+{
+    return resolveHistoryDir() + QStringLiteral("/") + m_sessionId
+           + QStringLiteral(".journal");
+}
+
 void AcpSessionModel::loadFromDisk()
 {
     if (m_sessionId.isEmpty()) {
         return;
     }
+    bool haveBase = false;
     const QString path = resolveHistoryFilePath();
     QFile f(path);
-    if (!f.exists()) {
-        return;
-    }
-    if (!f.open(QIODevice::ReadOnly)) {
-        qWarning() << "[acp-history] load open failed:" << path << f.errorString();
-        return;
-    }
-    const QByteArray bytes = f.readAll();
-    f.close();
-    QJsonParseError err{};
-    const QJsonDocument doc = QJsonDocument::fromJson(bytes, &err);
-    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
-        qWarning() << "[acp-history] load parse failed:" << path << err.errorString();
-        return;
-    }
-    const QJsonObject obj = doc.object();
-
-    // projectId — keep ctor value if null/missing.
-    const QJsonValue pid = obj.value(QStringLiteral("projectId"));
-    if (pid.isString()) {
-        m_projectId = pid.toString();
-    }
-    const QJsonValue acpId = obj.value(QStringLiteral("acpSessionId"));
-    if (acpId.isString()) {
-        m_acpSessionId = acpId.toString();
-    }
-    m_userSent = obj.value(QStringLiteral("userSent")).toBool(false);
-    m_sessionName = obj.value(QStringLiteral("sessionName")).toString();
-    m_agentTitle = obj.value(QStringLiteral("agentTitle")).toString();
-    if (const QJsonValue prewalk = obj.value(QStringLiteral("prewalkModel")); prewalk.isString())
-        m_prewalkModel = prewalk.toString();
-    if (const QJsonObject team = obj.value(QStringLiteral("team")).toObject(); !team.isEmpty()) {
-        m_teamInfo.runId = team.value(QStringLiteral("run")).toString();
-        m_teamInfo.participant = team.value(QStringLiteral("participant")).toString();
-        m_teamInfo.team = team.value(QStringLiteral("definition")).toObject();
-        m_teamInfo.briefed = team.value(QStringLiteral("briefed")).toBool();
-    }
-    const QJsonObject meta = obj.value(QStringLiteral("agentMeta")).toObject();
-    if (!meta.isEmpty()) {
-        for (const auto cv : meta.value(QStringLiteral("commands")).toArray()) {
-            const QJsonObject o = cv.toObject();
-            AcpCommandInfo c;
-            c.name = o.value(QStringLiteral("name")).toString();
-            c.description = o.value(QStringLiteral("description")).toString();
-            c.inputHint = o.value(QStringLiteral("hint")).toString();
-            if (!c.name.isEmpty())
-                m_availableCommands.append(c);
-        }
-        m_agentAdvertisesGoalCommand = meta.value(QStringLiteral("advertisesGoal")).toBool(false);
-        for (const auto mv : meta.value(QStringLiteral("modes")).toArray()) {
-            const QJsonObject o = mv.toObject();
-            m_availableModes.append({o.value(QStringLiteral("id")).toString(),
-                                     o.value(QStringLiteral("name")).toString(),
-                                     o.value(QStringLiteral("description")).toString()});
-        }
-        m_currentModeId = meta.value(QStringLiteral("currentMode")).toString();
-        for (const auto mv : meta.value(QStringLiteral("models")).toArray()) {
-            const QJsonObject o = mv.toObject();
-            m_availableModels.append({o.value(QStringLiteral("id")).toString(),
-                                      o.value(QStringLiteral("name")).toString(),
-                                      o.value(QStringLiteral("description")).toString()});
-        }
-        m_currentModelId = meta.value(QStringLiteral("currentModel")).toString();
-        for (const auto ov : meta.value(QStringLiteral("configOptions")).toArray()) {
-            const QJsonObject o = ov.toObject();
-            AcpConfigOption opt;
-            opt.id = o.value(QStringLiteral("id")).toString();
-            opt.name = o.value(QStringLiteral("name")).toString();
-            opt.description = o.value(QStringLiteral("description")).toString();
-            opt.category = o.value(QStringLiteral("category")).toString();
-            opt.currentValue = o.value(QStringLiteral("currentValue"));
-            for (const auto chv : o.value(QStringLiteral("options")).toArray()) {
-                const QJsonObject co = chv.toObject();
-                AcpConfigOptionChoice ch;
-                ch.value = co.value(QStringLiteral("value")).toString();
-                ch.name = co.value(QStringLiteral("name")).toString();
-                ch.description = co.value(QStringLiteral("description")).toString();
-                if (!ch.value.isEmpty())
-                    opt.options.append(ch);
-            }
-            if (!opt.id.isEmpty())
-                m_configOptions.append(opt);
-        }
-    }
-
-    // messages
-    const QJsonArray msgs = obj.value(QStringLiteral("messages")).toArray();
-    for (const auto mv : msgs) {
-        if (!mv.isObject()) {
-            continue;
-        }
-        const QJsonObject mo = mv.toObject();
-        AcpMessage msg;
-        msg.role = mo.value(QStringLiteral("role")).toString();
-        msg.content = contentBlocksFromJson(mo.value(QStringLiteral("content")).toArray());
-        msg.timestamp = static_cast<qint64>(mo.value(QStringLiteral("timestamp")).toDouble());
-        const QJsonValue cmd = mo.value(QStringLiteral("command"));
-        if (cmd.isString()) {
-            msg.command = cmd.toString();
-        }
-        const QJsonValue ec = mo.value(QStringLiteral("exitCode"));
-        if (ec.isDouble()) {
-            msg.exitCode = ec.toInt();
-        }
-        msg.fromGoalAgent = mo.value(QStringLiteral("fromGoalAgent")).toBool(false);
-        msg.fromGoalJudge = mo.value(QStringLiteral("fromGoalJudge")).toBool(false);
-        msg.marker = mo.value(QStringLiteral("marker")).toString();
-        m_messages.append(msg);
-    }
-
-    // toolCalls
-    const QJsonArray tcs = obj.value(QStringLiteral("toolCalls")).toArray();
-    for (const auto tv : tcs) {
-        if (!tv.isObject()) {
-            continue;
-        }
-        const QJsonObject to = tv.toObject();
-        AcpToolCall tc;
-        tc.id = to.value(QStringLiteral("toolCallId")).toString();
-        tc.title = to.value(QStringLiteral("title")).toString();
-        tc.name = to.value(QStringLiteral("name")).toString();
-        tc.kind = to.value(QStringLiteral("kind")).toString();
-        tc.status = to.value(QStringLiteral("status")).toString();
-        tc.content = to.value(QStringLiteral("content")).toArray();
-        tc.rawInput = to.value(QStringLiteral("rawInput")).toObject();
-        tc.rawOutput = to.value(QStringLiteral("rawOutput")).toObject();
-        tc.groupId = to.value(QStringLiteral("groupId")).toInt();
-        tc.backgrounded = to.value(QStringLiteral("backgrounded")).toBool(false);
-        tc.durationMs = static_cast<qint64>(to.value(QStringLiteral("durationMs")).toDouble(-1));
-        tc.parentToolCallId = to.value(QStringLiteral("parentToolCallId")).toString();
-        if (const QJsonValue review = to.value(QStringLiteral("autoReview")); review.isObject())
-            tc.autoReview = AcpProtocol::autoReviewFromJson(review.toObject());
-        if (!tc.id.isEmpty()) {
-            m_toolCalls.insert(tc.id, tc);
-            if (tc.groupId > m_currentGroupId) {
-                m_currentGroupId = tc.groupId;
-            }
-            // Arrival order lives on the parent (m_toolCalls is unordered).
-            const QJsonArray children = to.value(QStringLiteral("subagentChildren")).toArray();
-            if (!children.isEmpty()) {
-                QStringList &ids = m_subagentChildren[tc.id];
-                ids.reserve(children.size());
-                for (const auto cv : children) {
-                    if (QString id = cv.toString(); !id.isEmpty())
-                        ids.append(std::move(id));
-                }
-            }
-        }
-    }
-    // Children whose id the parent's list lacks (hand-edited or older file).
-    for (auto it = m_toolCalls.cbegin(); it != m_toolCalls.cend(); ++it) {
-        const QString &parent = it.value().parentToolCallId;
-        if (!parent.isEmpty() && !m_subagentChildren.value(parent).contains(it.key()))
-            m_subagentChildren[parent].append(it.key());
-    }
-
-    // timeline
-    const QJsonArray tl = obj.value(QStringLiteral("timeline")).toArray();
-    for (const auto ev : tl) {
-        if (!ev.isObject()) {
-            continue;
-        }
-        const QJsonObject eo = ev.toObject();
-        AcpTimelineEntry entry;
-        const QString type = eo.value(QStringLiteral("type")).toString();
-        if (type == QLatin1String("tool_call")) {
-            entry.kind = AcpTimelineEntry::Kind::ToolCall;
-            entry.toolCallId = eo.value(QStringLiteral("toolCallId")).toString();
-            const auto it = m_toolCalls.constFind(entry.toolCallId);
-            if (it != m_toolCalls.constEnd()) {
-                entry.groupId = it.value().groupId;
-            }
+    if (f.exists()) {
+        if (!f.open(QIODevice::ReadOnly)) {
+            qWarning() << "[acp-history] load open failed:" << path << f.errorString();
         } else {
-            entry.kind = AcpTimelineEntry::Kind::Message;
-            entry.messageIndex = eo.value(QStringLiteral("messageIndex")).toInt(-1);
+            const QByteArray bytes = f.readAll();
+            f.close();
+            QJsonParseError err{};
+            const QJsonDocument doc = QJsonDocument::fromJson(bytes, &err);
+            if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+                qWarning() << "[acp-history] load parse failed:" << path << err.errorString();
+            } else {
+                applyHistoryJson(doc.object());
+                haveBase = true;
+            }
         }
-        m_timeline.append(entry);
     }
 
-    // usage
+    bool journalClean = true;
+    bool haveJournal = false;
+    QFile journal(resolveJournalFilePath());
+    if (journal.exists() && journal.open(QIODevice::ReadOnly)) {
+        haveJournal = true;
+        journalClean = replayJournal(journal.readAll());
+        if (!journalClean)
+            qWarning() << "[acp-history] journal did not replay cleanly, rewriting:" << journal.fileName();
+    }
+    if (haveBase || haveJournal)
+        finishLoad();
+    // In step with the disk: later changes are journal records. Otherwise
+    // (nothing on disk yet, or a journal to heal) the next write is a snapshot.
+    m_snapshotDue = !haveBase || !journalClean;
+    markJournalSynced();
+}
+
+void AcpSessionModel::applyHistoryJson(const QJsonObject &obj)
+{
+    applyMetaJson(obj);
+    const QJsonObject meta = obj.value(QStringLiteral("agentMeta")).toObject();
+    if (!meta.isEmpty())
+        applyAgentMetaJson(meta);
+
+    const QJsonArray msgs = obj.value(QStringLiteral("messages")).toArray();
+    m_messages.reserve(m_messages.size() + msgs.size());
+    for (const auto mv : msgs) {
+        if (mv.isObject())
+            m_messages.append(messageFromJson(mv.toObject()));
+    }
+
+    const QJsonArray tcs = obj.value(QStringLiteral("toolCalls")).toArray();
+    m_toolCalls.reserve(m_toolCalls.size() + tcs.size());
+    for (const auto tv : tcs) {
+        if (tv.isObject())
+            applyToolCallJson(tv.toObject());
+    }
+
+    const QJsonArray tl = obj.value(QStringLiteral("timeline")).toArray();
+    m_timeline.reserve(m_timeline.size() + tl.size());
+    for (const auto ev : tl) {
+        if (ev.isObject())
+            m_timeline.append(timelineEntryFromJson(ev.toObject()));
+    }
+
     const QJsonValue uv = obj.value(QStringLiteral("usage"));
     if (uv.isObject()) {
         m_usage = usageFromJson(uv.toObject());
     }
 }
 
-QJsonObject AcpSessionModel::toHistoryJson() const
+// The top-level session fields (a base snapshot, or a journal "meta" record,
+// which carries all of them: an absent field is an empty one).
+void AcpSessionModel::applyMetaJson(const QJsonObject &obj)
+{
+    // projectId — keep ctor value if null/missing.
+    const QJsonValue pid = obj.value(QStringLiteral("projectId"));
+    if (pid.isString()) {
+        m_projectId = pid.toString();
+    }
+    m_acpSessionId = obj.value(QStringLiteral("acpSessionId")).toString();
+    m_userSent = obj.value(QStringLiteral("userSent")).toBool(false);
+    m_sessionName = obj.value(QStringLiteral("sessionName")).toString();
+    m_agentTitle = obj.value(QStringLiteral("agentTitle")).toString();
+    m_prewalkModel.reset();
+    if (const QJsonValue prewalk = obj.value(QStringLiteral("prewalkModel")); prewalk.isString())
+        m_prewalkModel = prewalk.toString();
+    m_teamInfo = {};
+    if (const QJsonObject team = obj.value(QStringLiteral("team")).toObject(); !team.isEmpty()) {
+        m_teamInfo.runId = team.value(QStringLiteral("run")).toString();
+        m_teamInfo.participant = team.value(QStringLiteral("participant")).toString();
+        m_teamInfo.team = team.value(QStringLiteral("definition")).toObject();
+        m_teamInfo.briefed = team.value(QStringLiteral("briefed")).toBool();
+    }
+}
+
+void AcpSessionModel::applyAgentMetaJson(const QJsonObject &meta)
+{
+    m_availableCommands.clear();
+    m_availableModes.clear();
+    m_availableModels.clear();
+    m_configOptions.clear();
+    for (const auto cv : meta.value(QStringLiteral("commands")).toArray()) {
+        const QJsonObject o = cv.toObject();
+        AcpCommandInfo c;
+        c.name = o.value(QStringLiteral("name")).toString();
+        c.description = o.value(QStringLiteral("description")).toString();
+        c.inputHint = o.value(QStringLiteral("hint")).toString();
+        if (!c.name.isEmpty())
+            m_availableCommands.append(c);
+    }
+    m_agentAdvertisesGoalCommand = meta.value(QStringLiteral("advertisesGoal")).toBool(false);
+    for (const auto mv : meta.value(QStringLiteral("modes")).toArray()) {
+        const QJsonObject o = mv.toObject();
+        m_availableModes.append({o.value(QStringLiteral("id")).toString(),
+                                 o.value(QStringLiteral("name")).toString(),
+                                 o.value(QStringLiteral("description")).toString()});
+    }
+    m_currentModeId = meta.value(QStringLiteral("currentMode")).toString();
+    for (const auto mv : meta.value(QStringLiteral("models")).toArray()) {
+        const QJsonObject o = mv.toObject();
+        m_availableModels.append({o.value(QStringLiteral("id")).toString(),
+                                  o.value(QStringLiteral("name")).toString(),
+                                  o.value(QStringLiteral("description")).toString()});
+    }
+    m_currentModelId = meta.value(QStringLiteral("currentModel")).toString();
+    for (const auto ov : meta.value(QStringLiteral("configOptions")).toArray()) {
+        const QJsonObject o = ov.toObject();
+        AcpConfigOption opt;
+        opt.id = o.value(QStringLiteral("id")).toString();
+        opt.name = o.value(QStringLiteral("name")).toString();
+        opt.description = o.value(QStringLiteral("description")).toString();
+        opt.category = o.value(QStringLiteral("category")).toString();
+        opt.currentValue = o.value(QStringLiteral("currentValue"));
+        for (const auto chv : o.value(QStringLiteral("options")).toArray()) {
+            const QJsonObject co = chv.toObject();
+            AcpConfigOptionChoice ch;
+            ch.value = co.value(QStringLiteral("value")).toString();
+            ch.name = co.value(QStringLiteral("name")).toString();
+            ch.description = co.value(QStringLiteral("description")).toString();
+            if (!ch.value.isEmpty())
+                opt.options.append(ch);
+        }
+        if (!opt.id.isEmpty())
+            m_configOptions.append(opt);
+    }
+}
+
+// Inserts or replaces one tool call (a base snapshot entry or a journal
+// "tc" record). False when it has no id.
+bool AcpSessionModel::applyToolCallJson(const QJsonObject &to)
+{
+    AcpToolCall tc;
+    tc.id = to.value(QStringLiteral("toolCallId")).toString();
+    if (tc.id.isEmpty())
+        return false;
+    tc.title = to.value(QStringLiteral("title")).toString();
+    tc.name = to.value(QStringLiteral("name")).toString();
+    tc.kind = to.value(QStringLiteral("kind")).toString();
+    tc.status = to.value(QStringLiteral("status")).toString();
+    tc.content = to.value(QStringLiteral("content")).toArray();
+    tc.rawInput = to.value(QStringLiteral("rawInput")).toObject();
+    tc.rawOutput = to.value(QStringLiteral("rawOutput")).toObject();
+    tc.groupId = to.value(QStringLiteral("groupId")).toInt();
+    tc.backgrounded = to.value(QStringLiteral("backgrounded")).toBool(false);
+    tc.durationMs = static_cast<qint64>(to.value(QStringLiteral("durationMs")).toDouble(-1));
+    tc.parentToolCallId = to.value(QStringLiteral("parentToolCallId")).toString();
+    if (const QJsonValue review = to.value(QStringLiteral("autoReview")); review.isObject())
+        tc.autoReview = AcpProtocol::autoReviewFromJson(review.toObject());
+    if (tc.groupId > m_currentGroupId) {
+        m_currentGroupId = tc.groupId;
+    }
+    // Arrival order lives on the parent (m_toolCalls is unordered).
+    const QJsonArray children = to.value(QStringLiteral("subagentChildren")).toArray();
+    if (!children.isEmpty()) {
+        QStringList ids;
+        ids.reserve(children.size());
+        for (const auto cv : children) {
+            if (QString id = cv.toString(); !id.isEmpty())
+                ids.append(std::move(id));
+        }
+        m_subagentChildren.emplace(tc.id, std::move(ids)); // replaces, like insert
+    }
+    const QString id = tc.id;
+    m_toolCalls.emplace(id, std::move(tc));
+    return true;
+}
+
+// Replays journal lines in order. False when it did not apply cleanly: a torn
+// last line (a write that never finished), a record that does not parse or
+// does not fit; the model then rewrites the session from a snapshot.
+bool AcpSessionModel::replayJournal(const QByteArray &data)
+{
+    bool clean = true;
+    qsizetype pos = 0;
+    while (pos < data.size()) {
+        const qsizetype nl = data.indexOf('\n', pos);
+        if (nl < 0)
+            return false; // torn tail
+        const QByteArray line = QByteArray::fromRawData(data.constData() + pos, nl - pos);
+        pos = nl + 1;
+        if (line.trimmed().isEmpty())
+            continue;
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()
+            || !applyJournalRecord(doc.object())) {
+            clean = false;
+        }
+    }
+    return clean;
+}
+
+bool AcpSessionModel::applyJournalRecord(const QJsonObject &rec)
+{
+    const QString type = rec.value(QStringLiteral("t")).toString();
+    const QJsonValue value = rec.value(QStringLiteral("v"));
+    if (type == QLatin1String("tc"))
+        return applyToolCallJson(value.toObject());
+    if (type == QLatin1String("m")) {
+        return placeAt(m_messages, rec.value(QStringLiteral("i")).toInt(-1),
+                       messageFromJson(value.toObject()));
+    }
+    if (type == QLatin1String("tl")) {
+        const int first = rec.value(QStringLiteral("i")).toInt(-1);
+        const QJsonArray entries = value.toArray();
+        for (int k = 0; k < entries.size(); ++k) {
+            if (!placeAt(m_timeline, first + k, timelineEntryFromJson(entries.at(k).toObject())))
+                return false;
+        }
+        return true;
+    }
+    if (type == QLatin1String("cut")) {
+        // A goal-judge turn removed from the tail (removeGoalJudgeTurn).
+        const int messages = rec.value(QStringLiteral("m")).toInt(-1);
+        const int timeline = rec.value(QStringLiteral("tl")).toInt(-1);
+        if (messages >= 0 && messages < m_messages.size())
+            m_messages.resize(messages);
+        if (timeline >= 0 && timeline < m_timeline.size())
+            m_timeline.resize(timeline);
+        for (const auto id : rec.value(QStringLiteral("drop")).toArray()) {
+            m_toolCalls.remove(id.toString());
+            m_subagentChildren.remove(id.toString());
+        }
+        return true;
+    }
+    if (type == QLatin1String("meta")) {
+        applyMetaJson(value.toObject());
+        return true;
+    }
+    if (type == QLatin1String("agentMeta")) {
+        applyAgentMetaJson(value.toObject());
+        return true;
+    }
+    if (type == QLatin1String("usage")) {
+        if (value.isObject())
+            m_usage = usageFromJson(value.toObject());
+        else
+            m_usage.reset();
+        return true;
+    }
+    return false; // a record this version does not know
+}
+
+// After the base and the journal: derived state the files do not carry.
+void AcpSessionModel::finishLoad()
+{
+    // Children whose id the parent's list lacks (hand-edited or older file).
+    for (auto it = m_toolCalls.cbegin(); it != m_toolCalls.cend(); ++it) {
+        const QString &parent = it.value().parentToolCallId;
+        if (!parent.isEmpty() && !m_subagentChildren.value(parent).contains(it.key()))
+            m_subagentChildren[parent].append(it.key());
+    }
+    for (AcpTimelineEntry &entry : m_timeline) {
+        if (entry.kind != AcpTimelineEntry::Kind::ToolCall)
+            continue;
+        const auto it = m_toolCalls.constFind(entry.toolCallId);
+        if (it != m_toolCalls.constEnd())
+            entry.groupId = it.value().groupId;
+    }
+}
+
+QJsonObject AcpSessionModel::metaJson() const
 {
     QJsonObject obj;
     obj.insert(QStringLiteral("projectId"),
@@ -520,6 +747,11 @@ QJsonObject AcpSessionModel::toHistoryJson() const
                                {QStringLiteral("definition"), m_teamInfo.team},
                                {QStringLiteral("briefed"), m_teamInfo.briefed}});
     }
+    return obj;
+}
+
+QJsonObject AcpSessionModel::agentMetaJson() const
+{
     // Prewalk switched: record the selection the session goes back to. Copies
     // the options only then.
     const QString *model = &m_currentModelId;
@@ -536,189 +768,244 @@ QJsonObject AcpSessionModel::toHistoryJson() const
         if (!m_selectionOverride->currentModel.isEmpty())
             model = &m_selectionOverride->currentModel;
     }
-    obj.insert(QStringLiteral("agentMeta"),
-               agentMetaToJson(m_availableCommands, m_agentAdvertisesGoalCommand, m_availableModes,
-                               m_currentModeId, m_availableModels, *model, *options));
+    return agentMetaToJson(m_availableCommands, m_agentAdvertisesGoalCommand, m_availableModes,
+                               m_currentModeId, m_availableModels, *model, *options);
+}
+
+QJsonObject AcpSessionModel::toolCallJson(const AcpToolCall &tc) const
+{
+    QJsonObject to;
+    to.insert(QStringLiteral("toolCallId"), tc.id);
+    to.insert(QStringLiteral("title"), tc.title);
+    if (!tc.name.isEmpty()) {
+        to.insert(QStringLiteral("name"), tc.name);
+    }
+    if (!tc.kind.isEmpty()) {
+        to.insert(QStringLiteral("kind"), tc.kind);
+    }
+    to.insert(QStringLiteral("status"), tc.status);
+    to.insert(QStringLiteral("content"), tc.content);
+    to.insert(QStringLiteral("groupId"), tc.groupId);
+    if (tc.backgrounded) {
+        to.insert(QStringLiteral("backgrounded"), true);
+    }
+    if (tc.durationMs >= 0) {
+        to.insert(QStringLiteral("durationMs"), static_cast<double>(tc.durationMs));
+    }
+    if (!tc.parentToolCallId.isEmpty()) {
+        to.insert(QStringLiteral("parentToolCallId"), tc.parentToolCallId);
+    }
+    if (tc.autoReview) {
+        to.insert(QStringLiteral("autoReview"), AcpProtocol::autoReviewToJson(*tc.autoReview));
+    }
+    if (const auto children = m_subagentChildren.constFind(tc.id);
+        children != m_subagentChildren.constEnd() && !children->isEmpty()) {
+        to.insert(QStringLiteral("subagentChildren"), QJsonArray::fromStringList(*children));
+    }
+    if (GrillMeForm::isGrillMeToolCall(tc.name, tc.title, tc.rawInput)) {
+        // Small (validated: <= 30 questions) and needed to restore the form.
+        to.insert(QStringLiteral("rawInput"), tc.rawInput);
+    } else if (!tc.rawInput.isEmpty()) {
+        QJsonObject slim;
+        auto copyField = [&](const QLatin1String &key) {
+            if (tc.rawInput.contains(key))
+                slim.insert(key, tc.rawInput.value(key));
+        };
+        copyField(QLatin1String("file_path"));
+        copyField(QLatin1String("path"));
+        copyField(QLatin1String("pattern"));
+        copyField(QLatin1String("query"));
+        copyField(QLatin1String("url"));
+        copyField(QLatin1String("information_request"));
+        copyField(QLatin1String("skill"));
+        copyField(QLatin1String("subagent_type"));
+        // A subagent call's instructions: its card shows them above the
+        // subagent's calls, and they mark the card as a subagent's.
+        if (AcpProtocol::isSubagentToolInput(tc.rawInput)) {
+            const QJsonObject kept = AcpProtocol::subagentInputForHistory(tc.rawInput);
+            for (auto it = kept.constBegin(); it != kept.constEnd(); ++it)
+                slim.insert(it.key(), it.value());
+        }
+        if (tc.rawInput.contains(QLatin1String("command"))) {
+            QString cmd = tc.rawInput.value(QLatin1String("command")).toString();
+            if (cmd.isEmpty() && tc.rawInput.value(QLatin1String("command")).isArray()) {
+                QStringList parts;
+                const QJsonArray command = tc.rawInput.value(QLatin1String("command")).toArray();
+                parts.reserve(command.size());
+                for (const auto &part : command) {
+                    const QString text = part.toString();
+                    if (!text.isEmpty()) {
+                        parts.append(text);
+                    }
+                }
+                cmd = parts.join(QLatin1Char(' '));
+            }
+            const int nl = cmd.indexOf(QLatin1Char('\n'));
+            if (nl >= 0) cmd.truncate(nl);
+            if (cmd.size() > 200) cmd.truncate(200);
+            if (!cmd.isEmpty()) {
+                slim.insert(QStringLiteral("command"), cmd);
+            }
+        }
+        if (tc.rawInput.contains(QLatin1String("description"))) {
+            QString desc = tc.rawInput.value(QLatin1String("description")).toString();
+            if (desc.size() > 200) desc.truncate(200);
+            slim.insert(QStringLiteral("description"), desc);
+        }
+        if (!slim.isEmpty()) {
+            to.insert(QStringLiteral("rawInput"), slim);
+        }
+    }
+    if (!tc.rawOutput.isEmpty()) {
+        QJsonObject slim;
+        auto copyField = [&](const QLatin1String &key) {
+            if (tc.rawOutput.contains(key)) {
+                QJsonValue value = tc.rawOutput.value(key);
+                if (value.isString()) {
+                    QString text = value.toString();
+                    if (text.size() > 4000) {
+                        text.truncate(4000);
+                    }
+                    value = QJsonValue(text);
+                } else if (value.isArray() || value.isObject()) {
+                    QString text = QString::fromUtf8(QJsonDocument(value.isArray()
+                        ? QJsonDocument(value.toArray())
+                        : QJsonDocument(value.toObject()))
+                            .toJson(QJsonDocument::Compact));
+                    if (text.size() > 4000) {
+                        text.truncate(4000);
+                    }
+                    value = QJsonValue(text);
+                }
+                slim.insert(key, value);
+            }
+        };
+        copyField(QLatin1String("stdout"));
+        copyField(QLatin1String("stderr"));
+        copyField(QLatin1String("aggregated_output"));
+        copyField(QLatin1String("formatted_output"));
+        copyField(QLatin1String("output"));
+        copyField(QLatin1String("content"));
+        copyField(QLatin1String("result"));
+        copyField(QLatin1String("results"));
+        copyField(QLatin1String("exit_code"));
+        copyField(QLatin1String("status"));
+        if (!slim.isEmpty()) {
+            to.insert(QStringLiteral("rawOutput"), slim);
+        }
+    }
+    return to;
+}
+
+QJsonObject AcpSessionModel::toHistoryJson() const
+{
+    QJsonObject obj = metaJson();
+    obj.insert(QStringLiteral("agentMeta"), agentMetaJson());
 
     QJsonArray msgs;
-    for (const AcpMessage &m : m_messages) {
-        QJsonObject mo;
-        mo.insert(QStringLiteral("role"), m.role);
-        mo.insert(QStringLiteral("content"), contentBlocksToJson(m.content));
-        mo.insert(QStringLiteral("timestamp"), QJsonValue(static_cast<double>(m.timestamp)));
-        if (m.command.has_value()) {
-            mo.insert(QStringLiteral("command"), *m.command);
-        }
-        if (m.exitCode.has_value()) {
-            mo.insert(QStringLiteral("exitCode"), *m.exitCode);
-        }
-        if (m.fromGoalAgent) {
-            mo.insert(QStringLiteral("fromGoalAgent"), true);
-        }
-        if (m.fromGoalJudge) {
-            mo.insert(QStringLiteral("fromGoalJudge"), true);
-        }
-        if (!m.marker.isEmpty()) {
-            mo.insert(QStringLiteral("marker"), m.marker);
-        }
-        msgs.append(mo);
-    }
+    for (const AcpMessage &m : m_messages)
+        msgs.append(messageToJson(m));
     obj.insert(QStringLiteral("messages"), msgs);
 
     QJsonArray tcs;
-    for (auto it = m_toolCalls.cbegin(); it != m_toolCalls.cend(); ++it) {
-        const AcpToolCall &tc = it.value();
-        QJsonObject to;
-        to.insert(QStringLiteral("toolCallId"), tc.id);
-        to.insert(QStringLiteral("title"), tc.title);
-        if (!tc.name.isEmpty()) {
-            to.insert(QStringLiteral("name"), tc.name);
-        }
-        if (!tc.kind.isEmpty()) {
-            to.insert(QStringLiteral("kind"), tc.kind);
-        }
-        to.insert(QStringLiteral("status"), tc.status);
-        to.insert(QStringLiteral("content"), tc.content);
-        to.insert(QStringLiteral("groupId"), tc.groupId);
-        if (tc.backgrounded) {
-            to.insert(QStringLiteral("backgrounded"), true);
-        }
-        if (tc.durationMs >= 0) {
-            to.insert(QStringLiteral("durationMs"), static_cast<double>(tc.durationMs));
-        }
-        if (!tc.parentToolCallId.isEmpty()) {
-            to.insert(QStringLiteral("parentToolCallId"), tc.parentToolCallId);
-        }
-        if (tc.autoReview) {
-            to.insert(QStringLiteral("autoReview"), AcpProtocol::autoReviewToJson(*tc.autoReview));
-        }
-        if (const auto children = m_subagentChildren.constFind(tc.id);
-            children != m_subagentChildren.constEnd() && !children->isEmpty()) {
-            to.insert(QStringLiteral("subagentChildren"), QJsonArray::fromStringList(*children));
-        }
-        if (GrillMeForm::isGrillMeToolCall(tc.name, tc.title, tc.rawInput)) {
-            // Small (validated: <= 30 questions) and needed to restore the form.
-            to.insert(QStringLiteral("rawInput"), tc.rawInput);
-        } else if (!tc.rawInput.isEmpty()) {
-            QJsonObject slim;
-            auto copyField = [&](const QLatin1String &key) {
-                if (tc.rawInput.contains(key))
-                    slim.insert(key, tc.rawInput.value(key));
-            };
-            copyField(QLatin1String("file_path"));
-            copyField(QLatin1String("path"));
-            copyField(QLatin1String("pattern"));
-            copyField(QLatin1String("query"));
-            copyField(QLatin1String("url"));
-            copyField(QLatin1String("information_request"));
-            copyField(QLatin1String("skill"));
-            copyField(QLatin1String("subagent_type"));
-            // A subagent call's instructions: its card shows them above the
-            // subagent's calls, and they mark the card as a subagent's.
-            if (AcpProtocol::isSubagentToolInput(tc.rawInput)) {
-                const QJsonObject kept = AcpProtocol::subagentInputForHistory(tc.rawInput);
-                for (auto it = kept.constBegin(); it != kept.constEnd(); ++it)
-                    slim.insert(it.key(), it.value());
-            }
-            if (tc.rawInput.contains(QLatin1String("command"))) {
-                QString cmd = tc.rawInput.value(QLatin1String("command")).toString();
-                if (cmd.isEmpty() && tc.rawInput.value(QLatin1String("command")).isArray()) {
-                    QStringList parts;
-                    const QJsonArray command = tc.rawInput.value(QLatin1String("command")).toArray();
-                    parts.reserve(command.size());
-                    for (const auto &part : command) {
-                        const QString text = part.toString();
-                        if (!text.isEmpty()) {
-                            parts.append(text);
-                        }
-                    }
-                    cmd = parts.join(QLatin1Char(' '));
-                }
-                const int nl = cmd.indexOf(QLatin1Char('\n'));
-                if (nl >= 0) cmd.truncate(nl);
-                if (cmd.size() > 200) cmd.truncate(200);
-                if (!cmd.isEmpty()) {
-                    slim.insert(QStringLiteral("command"), cmd);
-                }
-            }
-            if (tc.rawInput.contains(QLatin1String("description"))) {
-                QString desc = tc.rawInput.value(QLatin1String("description")).toString();
-                if (desc.size() > 200) desc.truncate(200);
-                slim.insert(QStringLiteral("description"), desc);
-            }
-            if (!slim.isEmpty()) {
-                to.insert(QStringLiteral("rawInput"), slim);
-            }
-        }
-        if (!tc.rawOutput.isEmpty()) {
-            QJsonObject slim;
-            auto copyField = [&](const QLatin1String &key) {
-                if (tc.rawOutput.contains(key)) {
-                    QJsonValue value = tc.rawOutput.value(key);
-                    if (value.isString()) {
-                        QString text = value.toString();
-                        if (text.size() > 4000) {
-                            text.truncate(4000);
-                        }
-                        value = QJsonValue(text);
-                    } else if (value.isArray() || value.isObject()) {
-                        QString text = QString::fromUtf8(QJsonDocument(value.isArray()
-                            ? QJsonDocument(value.toArray())
-                            : QJsonDocument(value.toObject()))
-                                .toJson(QJsonDocument::Compact));
-                        if (text.size() > 4000) {
-                            text.truncate(4000);
-                        }
-                        value = QJsonValue(text);
-                    }
-                    slim.insert(key, value);
-                }
-            };
-            copyField(QLatin1String("stdout"));
-            copyField(QLatin1String("stderr"));
-            copyField(QLatin1String("aggregated_output"));
-            copyField(QLatin1String("formatted_output"));
-            copyField(QLatin1String("output"));
-            copyField(QLatin1String("content"));
-            copyField(QLatin1String("result"));
-            copyField(QLatin1String("results"));
-            copyField(QLatin1String("exit_code"));
-            copyField(QLatin1String("status"));
-            if (!slim.isEmpty()) {
-                to.insert(QStringLiteral("rawOutput"), slim);
-            }
-        }
-        tcs.append(to);
-    }
+    for (auto it = m_toolCalls.cbegin(); it != m_toolCalls.cend(); ++it)
+        tcs.append(toolCallJson(it.value()));
     obj.insert(QStringLiteral("toolCalls"), tcs);
 
     QJsonArray timeline;
-    for (const AcpTimelineEntry &e : m_timeline) {
-        QJsonObject eo;
-        if (e.kind == AcpTimelineEntry::Kind::ToolCall) {
-            eo.insert(QStringLiteral("type"), QStringLiteral("tool_call"));
-            eo.insert(QStringLiteral("toolCallId"), e.toolCallId);
-        } else {
-            eo.insert(QStringLiteral("type"), QStringLiteral("message"));
-            eo.insert(QStringLiteral("messageIndex"), e.messageIndex);
-        }
-        timeline.append(eo);
-    }
+    for (const AcpTimelineEntry &e : m_timeline)
+        timeline.append(timelineEntryToJson(e));
     obj.insert(QStringLiteral("timeline"), timeline);
 
-    obj.insert(QStringLiteral("usage"),
-               m_usage.has_value() ? QJsonValue(usageToJson(*m_usage)) : QJsonValue());
+    obj.insert(QStringLiteral("usage"), usageJsonValue(m_usage));
     obj.insert(QStringLiteral("updatedAt"),
                QJsonValue(static_cast<double>(QDateTime::currentMSecsSinceEpoch())));
     return obj;
 }
 
+// The records for everything changed since the last write: tool calls and
+// messages marked dirty, messages and timeline entries past the watermarks,
+// and the small state when its record differs from the last one written.
+void AcpSessionModel::appendJournalDelta(QByteArray &out)
+{
+    for (const QString &id : std::as_const(m_dirtyToolCalls)) {
+        const auto it = m_toolCalls.constFind(id);
+        if (it != m_toolCalls.constEnd()) {
+            appendJournalLine(out, {{QStringLiteral("t"), QStringLiteral("tc")},
+                                    {QStringLiteral("v"), toolCallJson(it.value())}});
+        }
+    }
+    m_dirtyToolCalls.clear();
+
+    QList<int> changed(m_dirtyMessages.cbegin(), m_dirtyMessages.cend());
+    std::sort(changed.begin(), changed.end());
+    for (int i : std::as_const(changed)) {
+        if (i < m_journalMessages && i < m_messages.size()) {
+            appendJournalLine(out, {{QStringLiteral("t"), QStringLiteral("m")},
+                                    {QStringLiteral("i"), i},
+                                    {QStringLiteral("v"), messageToJson(m_messages.at(i))}});
+        }
+    }
+    for (int i = m_journalMessages; i < m_messages.size(); ++i) {
+        appendJournalLine(out, {{QStringLiteral("t"), QStringLiteral("m")},
+                                {QStringLiteral("i"), i},
+                                {QStringLiteral("v"), messageToJson(m_messages.at(i))}});
+    }
+    m_dirtyMessages.clear();
+    m_journalMessages = static_cast<int>(m_messages.size());
+
+    if (m_timeline.size() > m_journalTimeline) {
+        QJsonArray entries;
+        for (int i = m_journalTimeline; i < m_timeline.size(); ++i)
+            entries.append(timelineEntryToJson(m_timeline.at(i)));
+        appendJournalLine(out, {{QStringLiteral("t"), QStringLiteral("tl")},
+                                {QStringLiteral("i"), m_journalTimeline},
+                                {QStringLiteral("v"), entries}});
+    }
+    m_journalTimeline = static_cast<int>(m_timeline.size());
+
+    const auto writeIfChanged = [&out](QByteArray &last, const QJsonObject &record) {
+        QByteArray bytes = QJsonDocument(record).toJson(QJsonDocument::Compact);
+        if (bytes == last)
+            return;
+        out += bytes;
+        out += '\n';
+        last = std::move(bytes);
+    };
+    writeIfChanged(m_journalMeta, {{QStringLiteral("t"), QStringLiteral("meta")},
+                                   {QStringLiteral("v"), metaJson()}});
+    writeIfChanged(m_journalAgentMeta, {{QStringLiteral("t"), QStringLiteral("agentMeta")},
+                                        {QStringLiteral("v"), agentMetaJson()}});
+    writeIfChanged(m_journalUsage, {{QStringLiteral("t"), QStringLiteral("usage")},
+                                    {QStringLiteral("v"), usageJsonValue(m_usage)}});
+}
+
+// The disk holds the whole model now (loaded, or a snapshot just went out).
+void AcpSessionModel::markJournalSynced()
+{
+    m_journalMessages = static_cast<int>(m_messages.size());
+    m_journalTimeline = static_cast<int>(m_timeline.size());
+    m_dirtyMessages.clear();
+    m_dirtyToolCalls.clear();
+    m_pendingJournal.clear();
+    const auto bytes = [](const char *type, const QJsonValue &value) {
+        return QJsonDocument(QJsonObject{{QStringLiteral("t"), QLatin1String(type)},
+                                         {QStringLiteral("v"), value}})
+            .toJson(QJsonDocument::Compact);
+    };
+    m_journalMeta = bytes("meta", metaJson());
+    m_journalAgentMeta = bytes("agentMeta", agentMetaJson());
+    m_journalUsage = bytes("usage", usageJsonValue(m_usage));
+}
+
 void AcpSessionModel::schedulePersistIfNeeded()
 {
     if (m_historyStore == nullptr) {
+        // The disk falls behind: whatever store comes next starts from a snapshot.
+        m_snapshotDue = true;
         return;
     }
-    if (isEmpty()) {
+    if (isEmpty() && m_pendingJournal.isEmpty()) {
         return;
     }
     m_persistDirty = true;
@@ -743,15 +1030,31 @@ void AcpSessionModel::flushPendingPersist()
         m_persistTimer->stop();
     }
     m_persistDirty = false;
-    if (m_historyStore == nullptr || isEmpty()) {
+    if (m_historyStore == nullptr) {
         return;
     }
-    const QJsonObject payload = toHistoryJson();
+    if (m_snapshotDue) {
+        if (isEmpty())
+            return;
+        const QJsonObject payload = toHistoryJson();
+        markJournalSynced();
+        m_snapshotDue = false;
+        QMetaObject::invokeMethod(m_historyStore,
+                                  "writeSnapshot",
+                                  Qt::QueuedConnection,
+                                  Q_ARG(QString, m_sessionId),
+                                  Q_ARG(QJsonObject, payload));
+        return;
+    }
+    QByteArray records = std::exchange(m_pendingJournal, {});
+    appendJournalDelta(records);
+    if (records.isEmpty())
+        return;
     QMetaObject::invokeMethod(m_historyStore,
-                              "scheduleWrite",
+                              "appendJournal",
                               Qt::QueuedConnection,
                               Q_ARG(QString, m_sessionId),
-                              Q_ARG(QJsonObject, payload));
+                              Q_ARG(QByteArray, records));
 }
 
 void AcpSessionModel::onInitialized(const AcpAgentInfo &info,
@@ -937,8 +1240,11 @@ void AcpSessionModel::onThoughtChunk(const QString &text)
 void AcpSessionModel::attachSubagentChild(const QString &parentToolCallId, const QString &childId)
 {
     QStringList &ids = m_subagentChildren[parentToolCallId];
-    if (!ids.contains(childId))
+    if (!ids.contains(childId)) {
         ids.append(childId);
+        if (m_historyStore && !m_snapshotDue)
+            m_dirtyToolCalls.insert(parentToolCallId); // the list lives on the parent
+    }
 }
 
 bool AcpSessionModel::isBackgroundRunning(const QString &toolCallId) const
@@ -1647,6 +1953,23 @@ void AcpSessionModel::removeGoalJudgeTurn()
     closeGoalJudgeStreaming();
     m_goalJudgeTurnMessageBegin = -1;
     m_goalJudgeTurnTimelineBegin = -1;
+    // History journal: the disk may hold part of the removed tail. A cut
+    // record ahead of the next delta truncates it; nothing removed is written.
+    const int msgCount = static_cast<int>(m_messages.size());
+    const int tlCount = static_cast<int>(m_timeline.size());
+    if (m_historyStore && !m_snapshotDue
+        && (m_journalMessages > msgCount || m_journalTimeline > tlCount || !removedTools.isEmpty())) {
+        appendJournalLine(m_pendingJournal,
+                          {{QStringLiteral("t"), QStringLiteral("cut")},
+                           {QStringLiteral("m"), msgCount},
+                           {QStringLiteral("tl"), tlCount},
+                           {QStringLiteral("drop"), QJsonArray::fromStringList(removedTools)}});
+    }
+    m_journalMessages = std::min(m_journalMessages, msgCount);
+    m_journalTimeline = std::min(m_journalTimeline, tlCount);
+    m_dirtyMessages.removeIf([msgCount](int i) { return i >= msgCount; });
+    for (const QString &id : std::as_const(removedTools))
+        m_dirtyToolCalls.remove(id);
     if (!removedMsg.isEmpty() || !removedTools.isEmpty())
         emit goalJudgeTurnRemoved(removedMsg, removedTools);
     schedulePersistIfNeeded();

@@ -83,14 +83,24 @@ struct AcpTimelineEntry
 // available modes/models/commands/config options. Subscribes to AcpConnection
 // signals via public slots — Group 4 wires the QObject connections.
 //
-// Persistence: when `setHistoryStore` is called, state-mutating events coalesce
-// a full JSON snapshot before posting it to the worker store via
-// QMetaObject::invokeMethod (queued, thread-safe). The model never blocks on
-// writes and never rebuilds snapshots per streamed tool update.
+// Persistence (history journal): a session is `<sessionId>.json` (the base
+// snapshot, toHistoryJson) plus `<sessionId>.journal` (JSON lines appended
+// since). When `setHistoryStore` is called, changes coalesce for 500 ms and
+// then go to the worker store via QMetaObject::invokeMethod (queued):
+//  - the first write of a session with no base on disk (or one the model must
+//    heal) is a full snapshot;
+//  - every later write is the delta only: the tool calls, messages and
+//    timeline entries changed since the last write, a goal-judge cut, and the
+//    small state (meta / agentMeta / usage) when it changed. Cost is
+//    O(changed), never O(history): a 127k-call session took ~2 s of UI thread
+//    per full snapshot.
+// What changed is read off the model's own signals (every change the view is
+// told about is persisted), plus subagent child lists and goal-judge cuts.
+// The store compacts base + journal into a new base on its own thread.
 //
 // Load-on-construct: the constructor synchronously reads
 // `<historyDirOverride or AppDataLocation/acp-history>/<sessionId>.json`
-// if it exists. Missing file = empty model.
+// and replays its journal, if they exist. Missing files = empty model.
 class AcpSessionModel : public QObject
 {
     Q_OBJECT
@@ -104,8 +114,8 @@ public:
     ~AcpSessionModel() override;
 
     // Attach (or detach with nullptr) a worker history store. Non-owning.
-    // After attach, every state-mutating event posts a snapshot to the store
-    // via Qt::QueuedConnection.
+    // After attach, state-mutating events coalesce and post a journal delta
+    // (or, when due, a snapshot) to the store via Qt::QueuedConnection.
     void setHistoryStore(AcpHistoryStore *store);
 
     QString sessionId() const { return m_sessionId; }
@@ -204,6 +214,11 @@ public:
     // Build the persistable JSON snapshot. Exposed for tests.
     QJsonObject toHistoryJson() const;
 
+    // The snapshot of a session as its files on disk hold it (base + journal):
+    // the history store's compactor. Touches no shared state, so it runs on
+    // the store's thread.
+    static QJsonObject historyFromDisk(const QString &historyDir, const QString &sessionId);
+
 public slots:
     // -- Hooks for AcpConnection signals (Group 4 wires these up). ---------
     void onInitialized(const AcpProtocol::AcpAgentInfo &info,
@@ -282,6 +297,21 @@ signals:
 private:
     void schedulePersistIfNeeded();
     void flushPendingPersist();
+    // History journal (see the class comment).
+    QString resolveJournalFilePath() const;
+    void applyHistoryJson(const QJsonObject &obj);
+    void applyMetaJson(const QJsonObject &obj);
+    void applyAgentMetaJson(const QJsonObject &meta);
+    bool applyToolCallJson(const QJsonObject &to);
+    bool applyJournalRecord(const QJsonObject &rec);
+    bool replayJournal(const QByteArray &data);
+    void finishLoad();
+    QJsonObject metaJson() const;
+    QJsonObject agentMetaJson() const;
+    QJsonObject toolCallJson(const AcpProtocol::AcpToolCall &tc) const;
+    void appendJournalDelta(QByteArray &out);
+    void markJournalSynced();
+    void noteMessageChanged(int idx);
     void attachSubagentChild(const QString &parentToolCallId, const QString &childId);
     bool isBackgroundRunning(const QString &toolCallId) const;
     bool isAsyncSubagentLaunch(const AcpProtocol::AcpToolCall &tc) const;
@@ -304,6 +334,19 @@ private:
     AcpHistoryStore *m_historyStore = nullptr; // non-owning
     QTimer *m_persistTimer = nullptr;
     bool m_persistDirty = false;
+    // History journal state. Disk holds messages [0, m_journalMessages) and
+    // timeline [0, m_journalTimeline) as of the last write, except the dirty
+    // ones. m_snapshotDue: the next write is a full snapshot (no base on disk,
+    // a journal that needs healing, or changes made with no store attached).
+    bool m_snapshotDue = true;
+    int m_journalMessages = 0;
+    int m_journalTimeline = 0;
+    QSet<int> m_dirtyMessages;
+    QSet<QString> m_dirtyToolCalls;
+    QByteArray m_journalMeta;      // last meta / agentMeta / usage record written
+    QByteArray m_journalAgentMeta;
+    QByteArray m_journalUsage;
+    QByteArray m_pendingJournal;   // records ordered before the next write (cuts)
 
     QVector<AcpMessage> m_messages;
     QHash<QString, AcpProtocol::AcpToolCall> m_toolCalls;

@@ -668,6 +668,24 @@ target_sources(test_acp_session_model PRIVATE
 )
 add_test(NAME AcpSessionModel COMMAND test_acp_session_model)
 
+# --- AcpHistoryJournal: base + journal persistence reloads exactly ---
+qt_add_executable(test_acp_history_journal test_acp_history_journal.cpp)
+target_include_directories(test_acp_history_journal PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_acp_history_journal PRIVATE Qt6::Core Qt6::Test)
+target_sources(test_acp_history_journal PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/AcpHistoryStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/AcpHistoryStore.h
+    ${CMAKE_SOURCE_DIR}/src/AcpProtocol.cpp
+    ${CMAKE_SOURCE_DIR}/src/AcpProtocol.h
+    ${CMAKE_SOURCE_DIR}/src/AcpSessionModel.cpp
+    ${CMAKE_SOURCE_DIR}/src/AcpSessionModel.h
+    ${CMAKE_SOURCE_DIR}/src/GrillMeForm.cpp
+    ${CMAKE_SOURCE_DIR}/src/GrillMeForm.h
+    ${CMAKE_SOURCE_DIR}/src/DataPaths.cpp
+    ${CMAKE_SOURCE_DIR}/src/DataPaths.h
+)
+add_test(NAME AcpHistoryJournal COMMAND test_acp_history_journal)
+
 # --- AcpTranscriptTruncation: view-side 256-event cap, keep user/goal + last agent ---
 qt_add_executable(test_acp_transcript_truncation test_acp_transcript_truncation.cpp)
 target_include_directories(test_acp_transcript_truncation PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -3290,3 +3308,36 @@ add_test(NAME ControlApiAudit COMMAND $<TARGET_FILE:NotepadAI> --control-api-aud
 set_tests_properties(ControlApiAudit PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;NOTEPADAI_DATA_DIR=${CMAKE_BINARY_DIR}/control-api-audit-data"
     TIMEOUT 120)
+
+# --- bench_acp_long_session: manual timing of the UI-thread cost of a long
+#     ACP session (history snapshot, truncation, live wire replay through
+#     AcpConnection -> AcpSessionModel -> AcpSessionView, shown / hidden, with
+#     and without the history store). No ctest. Run it with `just bench-acp`
+#     (Release, wrapper justfile). ---
+qt_add_executable(bench_acp_long_session bench_acp_long_session.cpp)
+# Same sources as test_acp_session_view_wake, read here at the end so every
+# foreach above that appends to it (credential store, Switch agent, prompts.qrc)
+# is included.
+get_target_property(_bench_acp_srcs test_acp_session_view_wake SOURCES)
+list(FILTER _bench_acp_srcs EXCLUDE REGEX "test_acp_session_view_wake\\.cpp$")
+target_sources(bench_acp_long_session PRIVATE ${_bench_acp_srcs})
+target_include_directories(bench_acp_long_session PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/dialogs
+    ${CMAKE_SOURCE_DIR}/src/docks
+    ${CMAKE_SOURCE_DIR}/src/remote
+    ${CMAKE_SOURCE_DIR}/src/widgets
+)
+target_link_libraries(bench_acp_long_session PRIVATE
+    Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Test
+    SingleApplication::SingleApplication
+    xdiff
+)
+if(WIN32)
+    target_link_libraries(bench_acp_long_session PRIVATE psapi crypt32)
+elseif(APPLE)
+    target_link_libraries(bench_acp_long_session PRIVATE "-framework Security" "-framework CoreFoundation")
+endif()
+# moc must see NDEBUG like the app does (it gets it from scintilla's public
+# definitions): ApplicationSettings declares debug-only settings under #ifndef NDEBUG.
+target_compile_definitions(bench_acp_long_session PRIVATE $<$<CONFIG:Release>:NDEBUG=1>)

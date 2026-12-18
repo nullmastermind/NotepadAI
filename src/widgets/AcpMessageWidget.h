@@ -171,6 +171,11 @@ private:
     // table-bearing payload is O(N) per call; without debouncing, every
     // streamed chunk re-parses the whole document and the UI thread stalls.
     QTimer *m_rerenderTimer = nullptr;
+    // A session in the background (its page / dock explicitly hidden) renders
+    // nothing: the text accumulates in m_text and showEvent renders it once.
+    // Long sessions stream for days in background tabs.
+    bool m_renderDeferred = false;
+    bool inHiddenPage() const;
 
     // Plain-text roles (thought, system): m_text.left(m_plainShown) is what the
     // document holds. While m_text only grows (appendChunk), a re-render inserts

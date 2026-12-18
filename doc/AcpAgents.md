@@ -129,7 +129,7 @@ Per-session JSON file at `<QStandardPaths::AppDataLocation>/acp-history/<session
 - `usage` — `{ inputTokens, outputTokens, maxTokens }` or null
 - `updatedAt` — epoch milliseconds
 
-Writes are debounced at 500 ms per session by a `QTimer` on the worker thread; pending writes are flushed before the worker quits. Writes are atomic (`.tmp` + `QFile::rename`).
+Plus `<sessionId>.journal`: JSON lines appended after that base (`AcpSessionModel` owns the record format: `tc` tool-call upsert, `m` / `tl` message / timeline entries by index, `cut` goal-judge tail removal, `meta` / `agentMeta` / `usage` when they changed). Load = base, then journal replay; a torn last line or an unknown record makes the next write a full snapshot. The model coalesces changes for 500 ms and posts only what changed (`AcpHistoryStore::appendJournal`), so a write costs O(changed), never O(history); a full snapshot (`writeSnapshot`) goes out only when no base exists or the journal must heal. Writing a base removes the journal. The store compacts base + journal into a new base on its own thread once the journal reaches max(64 MB, base / 2). The base is written atomically (`QSaveFile`, compact JSON); journal records are idempotent by index, so a crash between a base commit and the journal removal replays harmlessly.
 
 ## Bumping the protocol version
 

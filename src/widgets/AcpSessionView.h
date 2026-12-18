@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <vector>
 
 #include "AcpDiffStat.h"
 #include "AcpErrorClassifier.h"
@@ -649,6 +650,11 @@ private:
     QVector<AcpToolCallCard *> m_currentGroupCards;
     QSet<int> m_truncatedMessageIndices;
     QSet<QString> m_truncatedToolCallIds;
+    // Per timeline index: 1 = already recorded in the truncated sets by a
+    // truncation pass. A pass then hashes only entries newly hidden, not every
+    // hidden one again (O(n) hash inserts per new card stalled 100k-entry
+    // sessions for ~6 ms per event, hidden or not).
+    std::vector<std::uint8_t> m_truncatedMask;
     QVector<QLabel *> m_truncationPlaceholders;
     QSet<int> m_reportMessages; // message indices of final reports (copy buttons)
 

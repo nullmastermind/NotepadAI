@@ -66,6 +66,9 @@ AcpAgentManager::AcpAgentManager(ApplicationSettings *settings, QObject *parent)
     m_registry = new AcpAgentRegistry(settings, this);
 
     m_historyStore = new AcpHistoryStore(nullptr);
+    // Long sessions persist as base + journal; the store folds a grown
+    // journal into a new base on its own thread.
+    m_historyStore->setCompactor(&AcpSessionModel::historyFromDisk);
     m_historyThread = new QThread(this);
     m_historyThread->setObjectName(QStringLiteral("AcpHistoryThread"));
     m_historyStore->moveToThread(m_historyThread);

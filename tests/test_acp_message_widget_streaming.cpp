@@ -46,6 +46,7 @@ private slots:
     void thought_resumeStreaming_reopensSettledCard_respectsManualCollapse();
     void system_goalAchieved_heightIncludesBadge();
     void system_goalAchieved_keepsBottomMargin();
+    void hiddenPage_defersRenderUntilShown();
 };
 
 void TestAcpMessageWidgetStreaming::assistant_streaming_buffers_chunks()
@@ -592,6 +593,42 @@ void TestAcpMessageWidgetStreaming::system_goalAchieved_keepsBottomMargin()
                             .arg(gap)
                             .arg(textBottom)
                             .arg(w.height())));
+}
+
+void TestAcpMessageWidgetStreaming::hiddenPage_defersRenderUntilShown()
+{
+    // A background session (its page hidden by the session tabs) renders
+    // nothing per chunk; showing the page renders the whole text once.
+    QWidget window;
+    window.resize(480, 400);
+    auto *page = new QWidget(&window);
+    page->resize(460, 380);
+    auto *thought = new AcpMessageWidget(QStringLiteral("thought"), page);
+    auto *reply = new AcpMessageWidget(QStringLiteral("assistant"), page);
+    thought->resize(420, 40);
+    reply->move(0, 200);
+    reply->resize(420, 40);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+    thought->setText(QStringLiteral("first"));
+    reply->setText(QStringLiteral("hello"));
+    auto *thoughtBrowser = thought->findChild<QTextBrowser *>();
+    auto *replyBrowser = reply->findChild<QTextBrowser *>();
+    QVERIFY(thoughtBrowser && replyBrowser);
+    QCOMPARE(thoughtBrowser->toPlainText(), QStringLiteral("first"));
+
+    page->hide(); // the session tab is switched away
+    thought->appendChunk(QStringLiteral(" second"));
+    reply->appendChunk(QStringLiteral(" world"));
+    reply->setText(QStringLiteral("hello world, rewritten"));
+    QTest::qWait(150); // past the streaming debounce
+    QCOMPARE(thoughtBrowser->toPlainText(), QStringLiteral("first"));
+    QVERIFY(!replyBrowser->toPlainText().contains(QStringLiteral("rewritten")));
+
+    page->show();
+    QCOMPARE(thoughtBrowser->toPlainText(), QStringLiteral("first second"));
+    QVERIFY(replyBrowser->toPlainText().contains(QStringLiteral("hello world, rewritten")));
 }
 
 QTEST_MAIN(TestAcpMessageWidgetStreaming)

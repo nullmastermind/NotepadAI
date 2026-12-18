@@ -25,6 +25,8 @@
 #include <QObject>
 #include <QString>
 
+#include <functional>
+
 class QTimer;
 
 Q_DECLARE_LOGGING_CATEGORY(lcAcpHistory)
@@ -35,10 +37,14 @@ Q_DECLARE_LOGGING_CATEGORY(lcAcpHistory)
 // but works on any thread provided callers respect Qt thread-affinity by
 // invoking the public slots via QMetaObject::invokeMethod or queued signals.
 //
-// Writes are debounced per session (500 ms single-shot timer). Calling
-// `scheduleWrite` for the same session repeatedly within the debounce window
-// REPLACES the pending payload — only the last payload is flushed (this
-// matches the model's "rebuild full snapshot on every mutation" approach).
+// A session is `<sessionId>.json` (the base snapshot) plus
+// `<sessionId>.journal` (JSON lines AcpSessionModel appended since; the model
+// owns the record format and replays it on load). Writing a base removes the
+// journal. `writeSnapshot` / `appendJournal` write at once (the model already
+// coalesces); `scheduleWrite` is debounced per session (500 ms single-shot
+// timer) and REPLACES any pending payload for the session. A journal that
+// grows past max(64 MB, base / 2) is compacted on this thread through the
+// compactor (base + journal -> new base), so load time stays bounded.
 //
 // On successful flush the store emits `flushed(sessionId)`. This signal is
 // part of the public API — callers (notably tests) use QSignalSpy to wait
@@ -64,6 +70,15 @@ public:
     // Builds the on-disk path for a given sessionId — exposed for tests
     // that want to assert file existence/contents.
     QString filePathForSession(const QString &sessionId) const;
+    QString journalPathForSession(const QString &sessionId) const;
+
+    // Reads a session's base + journal into one snapshot (runs on the
+    // store's thread). Set before the store moves to its thread. Without
+    // one, journals are never compacted.
+    using Compactor = std::function<QJsonObject(const QString &historyDir, const QString &sessionId)>;
+    void setCompactor(Compactor compactor);
+    // Smallest journal compacted (default 64 MB). Tests lower it.
+    void setCompactMinJournalBytes(qint64 bytes) { m_compactMinJournalBytes = bytes; }
 
 public slots:
     // Schedule (or reschedule) a persistence write for `sessionId`. The
@@ -71,8 +86,17 @@ public slots:
     // last one wins. Safe to call repeatedly in tight loops.
     void scheduleWrite(const QString &sessionId, const QJsonObject &payload);
 
-    // Delete the on-disk history file for `sessionId` and any pending
-    // in-memory payload. Missing-file is treated as success.
+    // Write `payload` as the session's base now and drop its journal. Cancels
+    // a pending scheduleWrite for the session (this payload is newer).
+    void writeSnapshot(const QString &sessionId, const QJsonObject &payload);
+
+    // Append journal lines (complete, newline-terminated records) after the
+    // session's base. A pending scheduleWrite is written first, since the
+    // lines describe changes made after it.
+    void appendJournal(const QString &sessionId, const QByteArray &lines);
+
+    // Delete the on-disk history (base and journal) for `sessionId` and any
+    // pending in-memory payload. Missing-file is treated as success.
     void deleteHistory(const QString &sessionId);
 
     // Synchronously flush every pending payload to disk. Used at
@@ -81,8 +105,8 @@ public slots:
     void flushAll();
 
 signals:
-    // Emitted after a session payload has been successfully written to
-    // disk. Public API (not debug-only): tests use this with QSignalSpy
+    // Emitted after a session payload (base or journal lines) has been
+    // successfully written to disk. Public API (not debug-only): tests use this with QSignalSpy
     // to observe write completion deterministically.
     void flushed(const QString &sessionId);
 
@@ -93,7 +117,13 @@ signals:
 
 private:
     void flushOne(const QString &sessionId);
+    bool writeBase(const QString &sessionId, const QJsonObject &payload);
+    void cancelPending(const QString &sessionId);
+    void maybeCompact(const QString &sessionId, qint64 journalSize);
     QTimer *ensureTimer(const QString &sessionId);
+
+    Compactor m_compactor;
+    qint64 m_compactMinJournalBytes = 64LL * 1024 * 1024;
 
     QString m_historyDir;
     QHash<QString, QTimer *> m_debounceTimers;

@@ -1213,6 +1213,7 @@ void AcpSessionView::rebind(AcpSessionModel *model, AcpConnection *connection)
     m_truncationPlaceholders.clear();
     m_truncatedMessageIndices.clear();
     m_truncatedToolCallIds.clear();
+    m_truncatedMask.clear();
     m_reportMessages.clear();
     m_foldedTurns.clear();
     m_expandQueue.clear();
@@ -1758,6 +1759,8 @@ void AcpSessionView::setEntryFolded(int i, bool folded)
     // Updates for a folded entry must not resurrect its widget: reuse the
     // truncation suppression sets that every update path already consults.
     const AcpTimelineEntry &e = timeline.at(i);
+    if (!folded && static_cast<size_t>(i) < m_truncatedMask.size())
+        m_truncatedMask[i] = 0; // shown again: a later pass may record it anew
     if (e.kind == AcpTimelineEntry::Kind::Message) {
         if (folded) m_truncatedMessageIndices.insert(e.messageIndex);
         else m_truncatedMessageIndices.remove(e.messageIndex);
@@ -2322,6 +2325,8 @@ void AcpSessionView::pruneStaleFoldedTurns()
         dropLiveTurnRow();
     if (m_foldedMask.size() > n)
         m_foldedMask.resize(n);
+    if (m_truncatedMask.size() > static_cast<size_t>(n))
+        m_truncatedMask.resize(n);
     m_foldedCount = 0;
     for (std::uint8_t v : m_foldedMask)
         m_foldedCount += v != 0 ? 1 : 0;
@@ -2355,9 +2360,12 @@ void AcpSessionView::recordTruncation(const AcpTranscriptTruncation::Plan &plan)
     if (!m_model) return;
     const auto &timeline = m_model->timeline();
     const int n = qMin(plan.visible.size(), timeline.size());
+    if (m_truncatedMask.size() < static_cast<size_t>(n))
+        m_truncatedMask.resize(n, 0);
     for (int i = 0; i < n; ++i) {
-        if (plan.visible.at(i) != 0)
+        if (plan.visible.at(i) != 0 || m_truncatedMask[i] != 0)
             continue;
+        m_truncatedMask[i] = 1;
         const AcpTimelineEntry &e = timeline.at(i);
         if (e.kind == AcpTimelineEntry::Kind::Message)
             m_truncatedMessageIndices.insert(e.messageIndex);
@@ -2414,9 +2422,13 @@ void AcpSessionView::maybeTruncateTranscript()
         &m_foldedMask);
     bool anyRemoved = false;
     const int lim = qMin(plan.visible.size(), n);
+    if (m_truncatedMask.size() < static_cast<size_t>(lim))
+        m_truncatedMask.resize(lim, 0);
     for (int i = 0; i < lim; ++i) {
-        if (plan.visible.at(i) != 0)
+        // Recorded by an earlier pass: in the sets, its widget already gone.
+        if (plan.visible.at(i) != 0 || m_truncatedMask[i] != 0)
             continue;
+        m_truncatedMask[i] = 1;
         const AcpTimelineEntry &e = timeline.at(i);
         if (e.kind == AcpTimelineEntry::Kind::Message) {
             m_truncatedMessageIndices.insert(e.messageIndex);

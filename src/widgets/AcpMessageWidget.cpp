@@ -338,8 +338,24 @@ void AcpMessageWidget::applyGoalSetFrame()
     update();
 }
 
+// An ancestor was hidden on purpose (inactive session page, closed dock,
+// hidden view). Never-shown ancestors do not count: a widget built before its
+// window is first shown, or in a test that never shows it, renders as before.
+bool AcpMessageWidget::inHiddenPage() const
+{
+    for (const QWidget *w = parentWidget(); w; w = w->parentWidget()) {
+        if (w->isHidden())
+            return w->testAttribute(Qt::WA_WState_ExplicitShowHide);
+    }
+    return false;
+}
+
 void AcpMessageWidget::scheduleRerender()
 {
+    if (inHiddenPage()) {
+        m_renderDeferred = true;
+        return;
+    }
     if (m_rerenderTimer) {
         if (!m_rerenderTimer->isActive()) {
             m_rerenderTimer->start();
@@ -514,6 +530,12 @@ void AcpMessageWidget::rescaleUserImages()
 
 void AcpMessageWidget::rerender()
 {
+    if (inHiddenPage()) {
+        m_renderDeferred = true;
+        flushRerender();
+        return;
+    }
+    m_renderDeferred = false;
     applyGoalSetFrame();
     if (m_role == QLatin1String("user")) {
         // User content is rendered directly in setContent() — block-by-block.
@@ -742,6 +764,10 @@ void AcpMessageWidget::resizeEvent(QResizeEvent *event)
 void AcpMessageWidget::showEvent(QShowEvent *event)
 {
     QFrame::showEvent(event);
+    if (m_renderDeferred) {
+        flushRerender();
+        rerender();
+    }
     // Session-tab switch shows this page without a size change, so resizeEvent
     // may not run. Re-measure now that we are actually visible and the stacked
     // layout has given us a real width.
