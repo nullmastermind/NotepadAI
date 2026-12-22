@@ -10,6 +10,7 @@
 
 #include <QtTest>
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
 #include <QJsonObject>
 #include <QMetaObject>
@@ -51,6 +52,7 @@ private slots:
     void openAgent_groupsByCwd_andRaiseFlag();
     void openSessions_persistAndRestoreDormant();
     void teamSession_mcpHookOptionsAndLifecycleSignals();
+    void fetchModelCatalog_runsInEmptyAppFolder();
 
 private:
     QTemporaryDir tempDir;
@@ -200,6 +202,41 @@ void TestAcpAgentManager::runHeadlessPrompt_doesNotOpenDock_closeSessionFreesImm
 
     manager.closeSession(sid);
     QVERIFY(manager.connectionFor(sid) == nullptr);
+}
+
+// Claude Code reads <cwd>/.claude/settings.json as project settings, over the
+// agent's own CLAUDE_CONFIG_DIR: started in the home folder it listed the models
+// of ~/.claude instead of the agent's.
+void TestAcpAgentManager::fetchModelCatalog_runsInEmptyAppFolder()
+{
+    ApplicationSettings settings;
+    AcpAgentManager manager(&settings);
+
+    AcpAgentDefinition def;
+    def.id = QStringLiteral("test-catalog");
+    def.name = QStringLiteral("Catalog");
+    def.command = QStringLiteral("definitely-not-a-real-binary-xyz");
+    QVERIFY(manager.registry()->addAgent(def));
+
+    int calls = 0;
+    QString error;
+    manager.fetchModelCatalog(def.id, this, [&](const AcpModelCatalog::Catalog &, const QString &e) {
+        ++calls;
+        error = e;
+    });
+
+    // Deleted later at the earliest, so still there.
+    const QList<AcpConnection *> connections = manager.findChildren<AcpConnection *>();
+    QCOMPARE(connections.size(), 1);
+    const QDir cwd(connections.first()->workingDirectory());
+    QVERIFY(cwd.exists());
+    QVERIFY(cwd.isEmpty(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot));
+    QVERIFY(cwd != QDir::home());
+    QVERIFY(cwd.absolutePath().startsWith(QDir(DataPaths::appDataLocation()).absolutePath() + QLatin1Char('/')));
+
+    QTRY_COMPARE_WITH_TIMEOUT(calls, 1, 5000);
+    QVERIFY(!error.isEmpty());
+    QVERIFY(!manager.cachedModelCatalog(def.id).has_value());
 }
 
 void TestAcpAgentManager::openAgent_groupsByCwd_andRaiseFlag()

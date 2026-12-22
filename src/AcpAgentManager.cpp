@@ -30,6 +30,7 @@
 #include "AiDockGroup.h"
 #include "ApplicationSettings.h"
 #include "ClaudeSessionFiles.h"
+#include "DataPaths.h"
 #include "GrillMeMcp.h"
 #include "ProfileScope.h"
 #include "remote/ExecutionContext.h"
@@ -214,12 +215,20 @@ AiAgentDock *AcpAgentManager::openAgent(const QString &agentId, const QString &w
     return dock;
 }
 
-void AcpAgentManager::fetchModelCatalog(const QString &agentId, const QString &workingDirectory, QObject *context,
-                                        ModelCatalogDone done)
+void AcpAgentManager::fetchModelCatalog(const QString &agentId, QObject *context, ModelCatalogDone done)
 {
     const AcpAgentDefinition agent = m_registry ? m_registry->agent(agentId) : AcpAgentDefinition{};
     if (agent.id.isEmpty()) {
         done({}, tr("There is no agent \"%1\".").arg(agentId));
+        return;
+    }
+    // Always an empty folder, never home or a project: Claude Code reads
+    // <cwd>/.claude/settings.json as project settings, which win over the
+    // agent's own CLAUDE_CONFIG_DIR. In home that file is the default account's
+    // user settings, so its models were listed for every Claude agent.
+    const QString workingDirectory = DataPaths::appDataLocation() + QStringLiteral("/acp-model-catalog");
+    if (!QDir().mkpath(workingDirectory)) {
+        done({}, tr("Could not create the folder \"%1\".").arg(QDir::toNativeSeparators(workingDirectory)));
         return;
     }
     QVector<CatalogWaiter> &waiters = m_catalogWaiters[agentId];

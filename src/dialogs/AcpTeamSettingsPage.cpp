@@ -20,7 +20,6 @@
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
 #include <QComboBox>
-#include <QDir>
 #include <QEvent>
 #include <QFormLayout>
 #include <QFrame>
@@ -857,7 +856,7 @@ void AcpTeamSettingsPage::fetchModels(const QString &agentId)
     m_fetchErrors.remove(agentId);
     refreshModelPickers(agentId);
     // `this` as the context: a page closed meanwhile is not called back.
-    m_models->fetchModelCatalog(agentId, QDir::homePath(), this,
+    m_models->fetchModelCatalog(agentId, this,
                                 [this, agentId](const AcpModelCatalog::Catalog &, const QString &error) {
                                     m_fetching.remove(agentId);
                                     if (!error.isEmpty())

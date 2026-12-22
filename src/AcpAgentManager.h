@@ -120,13 +120,12 @@ public:
                            const OpenOptions *options = nullptr);
 
     // Fetch models (Teams tab, Control API ai.agentModels): starts `agentId`
-    // locally in `workingDirectory` with no session of the user's, reads the
-    // models and effort levels its new session offers, then stops it (90 s at
-    // most). One fetch per agent at a time: later callers join it. `done` runs
-    // once, unless `context` is gone by then. A fetched catalog is cached.
+    // locally in an empty folder of the app with no session of the user's, reads
+    // the models and effort levels its new session offers, then stops it (90 s
+    // at most). One fetch per agent at a time: later callers join it. `done`
+    // runs once, unless `context` is gone by then. A fetched catalog is cached.
     using ModelCatalogDone = std::function<void(const AcpModelCatalog::Catalog &catalog, const QString &error)>;
-    void fetchModelCatalog(const QString &agentId, const QString &workingDirectory, QObject *context,
-                           ModelCatalogDone done);
+    void fetchModelCatalog(const QString &agentId, QObject *context, ModelCatalogDone done);
     // The catalog last fetched for `agentId`, if any.
     std::optional<AcpModelCatalog::Catalog> cachedModelCatalog(const QString &agentId) const;
 

@@ -23,7 +23,6 @@
 #include "docks/AiAgentDock.h"
 #include "widgets/AcpSessionView.h"
 
-#include <QDir>
 #include <QJsonArray>
 
 namespace control::commands {
@@ -192,7 +191,7 @@ void Registrar::aiTeams()
                     return;
                 }
             }
-            agents->fetchModelCatalog(agentId, QDir::homePath(), w,
+            agents->fetchModelCatalog(agentId, w,
                                       [ctx](const AcpModelCatalog::Catalog &catalog, const QString &error) {
                                           if (!error.isEmpty())
                                               ctx.fail(422, error);
