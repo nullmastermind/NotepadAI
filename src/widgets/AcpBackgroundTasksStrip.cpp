@@ -17,13 +17,16 @@
  */
 
 #include "AcpBackgroundTasksStrip.h"
+#include "AcpCommandWatch.h"
 
+#include <QDateTime>
 #include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QResizeEvent>
+#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -33,6 +36,7 @@ namespace {
 
 constexpr int kMaxVisibleRows = 4;
 constexpr int kDotSizePx = 8;
+constexpr int kElapsedTickMs = 30 * 1000;
 
 // Static palette-derived indicator dot (ui-dna.md: no timer repaints, palette
 // roles only so light and dark themes both read clearly).
@@ -141,20 +145,78 @@ AcpBackgroundTasksStrip::AcpBackgroundTasksStrip(QWidget *parent)
         "QLabel#bgTaskTime { color: palette(placeholder-text); background: transparent; border: none; }"
         "QLabel#bgTaskTitle { color: palette(text); background: transparent; border: none; }"
         "QLabel#bgTaskStatus { color: palette(placeholder-text); background: transparent; border: none; }"
+        "QLabel#bgTaskStatusAttention { color: palette(text); background: transparent; border: none; }"
         "QLabel#bgTaskMore { color: palette(placeholder-text); background: transparent; border: none; }"
-        "QToolButton#bgTaskStop { color: palette(placeholder-text); background: transparent; "
-        "border: none; padding: 1px 4px; border-radius: 3px; }"
-        "QToolButton#bgTaskStop:hover { color: palette(text); background: palette(midlight); }"));
+        "QToolButton#bgTaskStop, QToolButton#bgTaskCheck { color: palette(placeholder-text); "
+        "background: transparent; border: none; padding: 1px 4px; border-radius: 3px; }"
+        "QToolButton#bgTaskStop:hover, QToolButton#bgTaskCheck:hover { color: palette(text); "
+        "background: palette(midlight); }"));
 
     m_listLayout = new QVBoxLayout(this);
     m_listLayout->setContentsMargins(8, 5, 8, 5);
     m_listLayout->setSpacing(4);
 
+    m_tick = new QTimer(this);
+    m_tick->setTimerType(Qt::VeryCoarseTimer);
+    m_tick->setInterval(kElapsedTickMs);
+    connect(m_tick, &QTimer::timeout, this, &AcpBackgroundTasksStrip::refreshElapsed);
+
     hide();
+}
+
+void AcpBackgroundTasksStrip::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    refreshElapsed();
+    updateTicking();
+}
+
+void AcpBackgroundTasksStrip::hideEvent(QHideEvent *event)
+{
+    QWidget::hideEvent(event);
+    m_tick->stop();
+}
+
+void AcpBackgroundTasksStrip::updateTicking()
+{
+    if (m_elapsed.isEmpty() || !isVisible())
+        m_tick->stop();
+    else if (!m_tick->isActive())
+        m_tick->start();
+}
+
+void AcpBackgroundTasksStrip::refreshElapsed()
+{
+    if (m_elapsed.isEmpty())
+        return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    for (const ElapsedLabel &e : std::as_const(m_elapsed)) {
+        const qint64 ms = now - e.startedAtMs;
+        const QString text = ms < AcpCommandWatch::kMinuteMs
+            ? e.statusText
+            : QStringLiteral("%1 · %2").arg(e.statusText, AcpCommandWatch::durationLabel(ms));
+        if (e.label->text() != text)
+            e.label->setText(text);
+    }
+}
+
+QToolButton *AcpBackgroundTasksStrip::addButton(QWidget *row, const char *objectName, const QString &text,
+                                               const QString &toolTip)
+{
+    auto *button = new QToolButton(row);
+    button->setObjectName(QLatin1String(objectName));
+    button->setAutoRaise(true);
+    button->setText(text);
+    button->setToolTip(toolTip);
+    button->setAccessibleName(toolTip);
+    row->layout()->addWidget(button);
+    row->layout()->setAlignment(button, Qt::AlignVCenter);
+    return button;
 }
 
 void AcpBackgroundTasksStrip::clearRows()
 {
+    m_elapsed.clear();
     if (!m_listLayout)
         return;
     while (m_listLayout->count() > 0) {
@@ -188,6 +250,7 @@ void AcpBackgroundTasksStrip::setItems(const QVector<Item> &items)
     m_items = items;
     clearRows();
     if (m_items.isEmpty()) {
+        updateTicking();
         hide();
         return;
     }
@@ -227,24 +290,26 @@ void AcpBackgroundTasksStrip::setItems(const QVector<Item> &items)
 
         if (!item.statusText.isEmpty()) {
             auto *statusLbl = new QLabel(item.statusText, row);
-            statusLbl->setObjectName(QStringLiteral("bgTaskStatus"));
+            statusLbl->setObjectName(item.attention ? QStringLiteral("bgTaskStatusAttention")
+                                                    : QStringLiteral("bgTaskStatus"));
             statusLbl->setTextFormat(Qt::PlainText);
             statusLbl->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
             hl->addWidget(statusLbl, 0, Qt::AlignVCenter);
+            if (item.startedAtMs > 0)
+                m_elapsed.append({statusLbl, item.statusText, item.startedAtMs});
         }
 
-        if (item.canStop && !item.stopTaskId.isEmpty()) {
-            auto *stopBtn = new QToolButton(row);
-            stopBtn->setObjectName(QStringLiteral("bgTaskStop"));
-            stopBtn->setAutoRaise(true);
-            stopBtn->setText(QStringLiteral("×"));
-            stopBtn->setToolTip(tr("Stop background task"));
-            stopBtn->setAccessibleName(tr("Stop background task"));
+        if (item.viaAgent) {
+            // Queued: a click can end in setItems, which rebuilds the rows.
+            const QString id = item.toolCallId;
+            connect(addButton(row, "bgTaskCheck", tr("Check"), tr("Ask the agent whether this command is stuck")),
+                    &QToolButton::clicked, this, [this, id]() { emit agentCheckRequested(id); }, Qt::QueuedConnection);
+            connect(addButton(row, "bgTaskStop", QStringLiteral("×"), tr("Ask the agent to stop this command")),
+                    &QToolButton::clicked, this, [this, id]() { emit agentStopRequested(id); }, Qt::QueuedConnection);
+        } else if (item.canStop && !item.stopTaskId.isEmpty()) {
             const QString taskId = item.stopTaskId;
-            connect(stopBtn, &QToolButton::clicked, this, [this, taskId]() {
-                emit stopRequested(taskId);
-            });
-            hl->addWidget(stopBtn, 0, Qt::AlignVCenter);
+            connect(addButton(row, "bgTaskStop", QStringLiteral("×"), tr("Stop background task")),
+                    &QToolButton::clicked, this, [this, taskId]() { emit stopRequested(taskId); });
         }
 
         m_listLayout->addWidget(row);
@@ -257,5 +322,7 @@ void AcpBackgroundTasksStrip::setItems(const QVector<Item> &items)
         m_listLayout->addWidget(more);
     }
 
+    refreshElapsed();
     show();
+    updateTicking();
 }

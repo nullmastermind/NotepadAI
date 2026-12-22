@@ -17,6 +17,7 @@
  */
 
 #include "ApplicationSettings.h"
+#include "AcpCommandWatch.h"
 
 #include <QApplication>
 #include <QFont>
@@ -234,6 +235,7 @@ CREATE_SETTING(Ai, CommitMessageStreamIdleTimeoutSec, commitMessageStreamIdleTim
 CREATE_SETTING(Ai, CommitMessageGenerateShortcut, commitMessageGenerateShortcut, QString, QStringLiteral("Ctrl+Alt+G"))
 
 CREATE_SETTING(Ai, SyncWorkspaceOnAiSwitch, syncWorkspaceOnAiSwitch, bool, true)
+CREATE_SETTING(Ai, CommandCheckMinutes, commandCheckMinutes, int, AcpCommandWatch::kDefaultCheckMinutes)
 CREATE_SETTING(Ai, UsagePercentRemaining, usagePercentRemaining, bool, false)
 CREATE_SETTING(Ai, UsageClaudeConfigDirs, usageClaudeConfigDirs, QStringList, QStringList())
 // NOLINTEND(bugprone-throwing-static-initialization,performance-unnecessary-value-param)

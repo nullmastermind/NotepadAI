@@ -38,6 +38,7 @@
 #include <functional>
 
 #include "AcpAgentDefinition.h"
+#include "AcpCommandWatch.h"
 #include "AcpErrorClassifier.h"
 #include "AcpProtocol.h"
 #include "AcpScheduledJobs.h"
@@ -151,7 +152,11 @@ public:
     }
 
     void setSessionIdForTest(const QString &id) { m_sessionId = id; }
-    void setDefinitionForTest(const AcpAgentDefinition &agent) { m_agent = agent; }
+    void setDefinitionForTest(const AcpAgentDefinition &agent)
+    {
+        m_agent = agent;
+        refreshAgentKind();
+    }
 
     // The last promptEnded was the agent's own end of a model cycle (a cycle
     // result), not the quiet-period guess a wake-up turn otherwise ends on.
@@ -204,6 +209,27 @@ public:
     // A call since the last prompt whose last status is `pending` (agy's
     // ask_question waiting for the user's next prompt after end_turn).
     bool questionAwaitsAnswer() const;
+    // Command check (GLOSSARY; agy only): commands the agent runs, and asking
+    // it about them. `minutes` of silence before the first automatic check;
+    // 0 = never on its own.
+    void setCommandCheckMinutes(int minutes);
+    void setCommandCheckIntervalMsForTest(qint64 ms);
+    const QVector<AcpCommandWatch::Command> &runningCommands() const { return m_commandWatch.commands(); }
+    const AcpCommandWatch::Command *runningCommand(const QString &toolCallId) const
+    {
+        return m_commandWatch.find(toolCallId);
+    }
+    // Something the user must answer first (a question form): no automatic
+    // check while it says true.
+    void setCommandCheckHold(std::function<bool()> hold) { m_commandCheckHold = std::move(hold); }
+    // Asks the agent to look at these running commands (all of them when
+    // empty). Steers an open turn, else starts one. False when nothing fits or
+    // the agent cannot take a prompt now (a permission waits, exited).
+    bool checkCommands(const QStringList &toolCallIds, bool byUser);
+    // Asks the agent to stop one command. ACP has no call for it, and
+    // cancelling the turn would kill all of them.
+    bool stopCommand(const QString &toolCallId);
+
     void setBackgroundWakeGraceMsForTest(int ms) { m_bgWakeGraceMs = ms; }
     void setWakeIdleEndDelayMsForTest(int ms) { m_wakeIdleEndDelayMs = ms; }
     // Catch-up (AcpCatchUp): polling session/list for a turn no stream showed.
@@ -282,6 +308,14 @@ signals:
     // Live ScheduleWakeup / CronCreate jobs changed (display only: the agent
     // offers no host-side way to cancel them). Emitted only on a real change.
     void scheduledJobsChanged();
+    // runningCommands() changed in what the user sees: one went to the
+    // background, ended, or is overdue.
+    void runningCommandsChanged();
+    // The agent was asked to check these commands.
+    void commandsChecked(const QVector<AcpCommandWatch::Command> &commands, bool byUser);
+    void commandStopRequested(const AcpCommandWatch::Command &command);
+    // Still running after kChecksBeforeAlert automatic checks.
+    void commandOverdue(const AcpCommandWatch::Command &command);
     // A permission request arrived, was answered, or was dropped (agent exit):
     // hasPendingPermissions() may have flipped.
     void pendingPermissionsChanged();
@@ -385,11 +419,24 @@ private:
     void noteModelCycleResult();
     // True while the agent still has unfinished work the idle timer cannot
     // see as traffic: an open tool call or a permission waiting on the user.
+    // Daemon commands do not count: the agent does not wait for them.
     bool hasOpenWork() const;
     void trackToolCallStatus(const QString &toolCallId, const QString &status);
     // Tells the model that each still-open tool call outlived its turn (see the
     // session/prompt result): emits a `backgrounded` update per call.
     void markOpenToolCallsBackgrounded();
+    // The same for daemons a wake-up turn leaves behind.
+    void releaseOpenDaemons();
+
+    // Command check (AcpCommandWatch).
+    bool isAntigravity() const { return m_isAntigravity; }
+    void refreshAgentKind();
+    void watchCommand(const QString &toolCallId, const QString &name, const QString &status,
+                      const QJsonObject &rawInput);
+    void rearmCommandTimer();
+    void onCommandTimer();
+    // A host note for the agent, now: into the open turn, or as a new one.
+    bool sendAgentNote(const QString &text);
 
     // Catch-up for turns the agent runs with no stream open (agy: a background
     // command that ends after `end_turn` wakes the model, and only a
@@ -398,6 +445,8 @@ private:
     // replay (never rendered) and feed only what is missing (AcpCatchUp) as a
     // wake-up turn. Settles once those calls are final and `updatedAt` holds
     // for m_catchUpSettleMs. Needs loadSession + sessionCapabilities.list.
+    // Never on agy >= 1.6.1: it streams those turns itself, and a session/load
+    // kills the commands it is running.
     bool catchUpSupported() const;
     void armCatchUp();
     void disarmCatchUp();
@@ -497,6 +546,12 @@ private:
     // agy's reply to a finished command came 36 s after its completion was
     // recorded (gemini-4, 2026-11-16): wait well past that before settling.
     int m_catchUpSettleMs = 90000;
+    bool m_isAntigravity = false;
+    // agy >= 1.6.1 sends what happens outside a session/prompt as it happens.
+    bool m_streamsOutsidePrompts = false;
+    AcpCommandWatch m_commandWatch;
+    QTimer *m_commandTimer = nullptr;
+    std::function<bool()> m_commandCheckHold;
     // What the client has seen, for AcpCatchUp::missingUpdates.
     QString m_turnText;                  // main-agent text since the last prompt
     QHash<QString, QString> m_toolStatus; // every tool call: id -> last status

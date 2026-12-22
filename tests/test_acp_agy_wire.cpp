@@ -135,6 +135,14 @@ const char *kSubagentLaunched = R"({"sessionUpdate":"tool_call_update","toolCall
 // `_meta.antigravity`; an escalated one on the permission request's `_meta`).
 const char *kEditAutoApproved = R"({"sessionUpdate":"tool_call_update","toolCallId":"call_edit","status":"completed","_meta":{"antigravity":{"autoReview":{"decision":"approved","mode":"accept-edits"}}}})";
 const char *kEscalatedPermission = R"({"jsonrpc":"2.0","id":41,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"call_rm","title":"rm -rf ../other","kind":"execute"},"options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},{"optionId":"reject_once","name":"Deny","kind":"reject_once"}],"_meta":{"antigravity":{"autoReview":{"decision":"escalated","mode":"auto","trigger":{"type":"cross_project_isolation","detail":"../other"}}}}}})";
+// agy 1.6.1: a command the model does not wait for (IsDaemon) and an ordinary
+// one. The turn stays open for the second only, and each goes `pending` while
+// its permission is asked.
+const char *kDaemonStart = R"({"sessionUpdate":"tool_call","toolCallId":"call_dev","name":"run_command","status":"in_progress","kind":"execute","title":"npm run dev","rawInput":{"CommandLine":"npm run dev","IsDaemon":true,"WaitMsBeforeAsync":0,"toolSummary":"Start dev server"}})";
+const char *kDaemonDone = R"({"sessionUpdate":"tool_call_update","toolCallId":"call_dev","name":"run_command","status":"completed","kind":"execute","title":"npm run dev","rawInput":{"CommandLine":"npm run dev","IsDaemon":true,"WaitMsBeforeAsync":0}})";
+const char *kHangStart = R"({"sessionUpdate":"tool_call","toolCallId":"call_hang","name":"run_command","status":"in_progress","kind":"execute","title":"python remote_build.py pull-src","rawInput":{"CommandLine":"python remote_build.py pull-src","WaitMsBeforeAsync":0,"toolSummary":"Pull sources"}})";
+const char *kHangKilled = R"({"sessionUpdate":"tool_call_update","toolCallId":"call_hang","name":"run_command","status":"failed","kind":"execute","title":"python remote_build.py pull-src","rawInput":{"CommandLine":"python remote_build.py pull-src","WaitMsBeforeAsync":0}})";
+
 // An agent without agy's system-prompt addition.
 const char *kPlainInitialize = R"({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"list":{}}},"agentInfo":{"name":"other","version":"1"}})";
 
@@ -206,6 +214,46 @@ struct Session
         QObject::connect(&conn, &AcpConnection::promptEnded, model.get(), &AcpSessionModel::onPromptEnded);
         QObject::connect(&conn, &AcpConnection::sessionTitleChanged, model.get(),
                          &AcpSessionModel::onSessionTitleChanged);
+    }
+
+    // The agent is `agy acp` (no handshake, so no version).
+    void beAntigravity()
+    {
+        AcpAgentDefinition agent;
+        agent.id = QStringLiteral("agy");
+        agent.command = QStringLiteral("agy");
+        agent.args = {QStringLiteral("acp")};
+        conn.setDefinitionForTest(agent);
+    }
+
+    // initialize + session/new against an agy of this version.
+    void handshake(const QString &version)
+    {
+        channel->written.clear();
+        m_readLines = 0;
+        channel->emitStarted();
+        QJsonObject init = obj(kAgyInitialize);
+        init.insert(QStringLiteral("agentInfo"),
+                    QJsonObject{{QStringLiteral("name"), QStringLiteral("Antigravity ACP Server")},
+                                {QStringLiteral("version"), version}});
+        answer(takeRequest("initialize"), init);
+        answer(takeRequest("session/new"), {{QStringLiteral("sessionId"), QStringLiteral("s1")}});
+    }
+
+    QString promptTextOf(const QJsonObject &request) const
+    {
+        return request.value(QStringLiteral("params")).toObject().value(QStringLiteral("prompt")).toArray()
+            .first().toObject().value(QStringLiteral("text")).toString();
+    }
+
+    QStringList systemTexts() const
+    {
+        QStringList out;
+        for (const auto &m : model->messages()) {
+            if (m.role == QLatin1String("system") && !m.content.isEmpty())
+                out << m.content.first().text;
+        }
+        return out;
     }
 
     int prompt(const QString &text)
@@ -350,6 +398,14 @@ private slots:
     void configOptions_descriptionsAndDynamicModes();
     void authLogoutTierAndEagerMcp();
     void backgroundTasksStrip_showsAgyWorkflowAndScheduleAndClaudeStop();
+    void commandCheck_asksInsideTheOpenTurn_untilTheCommandEnds();
+    void commandCheck_heldWhileAPermissionWaits();
+    void commandCheck_inAWakeUpTurn_endsWithItsOwnPrompt();
+    void commandCheck_onlyForAntigravity();
+    void commandCheck_stripButtonsAndNotices();
+    void daemon_isNotWaitedFor();
+    void catchUp_neverOnAgyThatStreamsWakeUps();
+    void catchUp_noLoadWhileAWakeUpTurnRunsACommand();
 };
 
 void TestAcpAgyWire::sessionInfoUpdate_titlesTheSession()
@@ -1431,6 +1487,174 @@ void TestAcpAgyWire::backgroundTasksStrip_showsAgyWorkflowAndScheduleAndClaudeSt
     stopBtn->click();
     QCOMPARE(stopSpy.count(), 1);
     QCOMPARE(stopSpy.at(0).at(0).toString(), QStringLiteral("t_claude"));
+}
+
+void TestAcpAgyWire::commandCheck_asksInsideTheOpenTurn_untilTheCommandEnds()
+{
+    Session s;
+    s.beAntigravity();
+    s.conn.setCommandCheckIntervalMsForTest(300);
+    const int first = s.prompt(QStringLiteral("build it"));
+    s.m_readLines = 1; // past that prompt
+    s.push(kHangStart);
+
+    // Silence: the agent is asked, with the first prompt still out.
+    const QJsonObject nudge = s.waitRequest("session/prompt");
+    QVERIFY(!nudge.isEmpty());
+    QVERIFY(s.promptTextOf(nudge).contains(QStringLiteral("`python remote_build.py pull-src`")));
+    QCOMPARE(s.conn.runningCommands().first().checks, 1);
+
+    // agy answers the first prompt at once; the turn goes on under the second.
+    s.endPrompt(first);
+    QTest::qWait(400); // longer than the idle end
+    QVERIFY(s.model->isProcessing());
+    QVERIFY(!s.call("call_hang").backgroundRunning);
+    s.push(kHangKilled);
+    s.push(kStartedText);
+    QVERIFY(s.conn.runningCommands().isEmpty());
+    s.endPrompt(nudge.value(QStringLiteral("id")).toInt());
+    QTRY_VERIFY(!s.model->isProcessing());
+    QTest::qWait(700);
+    QVERIFY(s.takeRequest("session/prompt").isEmpty()); // nothing left to ask about
+}
+
+void TestAcpAgyWire::commandCheck_heldWhileAPermissionWaits()
+{
+    Session s;
+    s.beAntigravity();
+    s.conn.setCommandCheckIntervalMsForTest(200);
+    s.prompt(QStringLiteral("build it"));
+    s.m_readLines = 1;
+    s.push(kHangStart);
+    s.channel->pushStdout(QByteArray(kEscalatedPermission) + '\n');
+    QVERIFY(s.conn.hasPendingPermissions());
+    QTest::qWait(1600);
+    QVERIFY(s.takeRequest("session/prompt").isEmpty());
+    QVERIFY(!s.conn.checkCommands({}, true));
+    s.conn.respondToPermission(QStringLiteral("41"), QStringLiteral("selected"), QStringLiteral("allow_once"));
+    QVERIFY(!s.waitRequest("session/prompt").isEmpty());
+}
+
+void TestAcpAgyWire::commandCheck_inAWakeUpTurn_endsWithItsOwnPrompt()
+{
+    Session s;
+    s.beAntigravity();
+    s.conn.setCommandCheckIntervalMsForTest(0);
+    s.push(kHangStart); // no prompt of ours is out
+    QVERIFY(s.model->isProcessing());
+    QVERIFY(s.conn.checkCommands({}, true));
+    const QJsonObject nudge = s.takeRequest("session/prompt");
+    QVERIFY(!nudge.isEmpty());
+    s.push(kHangKilled);
+    s.endPrompt(nudge.value(QStringLiteral("id")).toInt());
+    QTRY_VERIFY(!s.model->isProcessing());
+}
+
+void TestAcpAgyWire::commandCheck_onlyForAntigravity()
+{
+    Session s; // some other agent with a run_command tool
+    s.conn.setCommandCheckIntervalMsForTest(50);
+    s.prompt(QStringLiteral("build it"));
+    s.push(kHangStart);
+    QVERIFY(s.conn.runningCommands().isEmpty());
+    QVERIFY(!s.conn.checkCommands({}, true));
+}
+
+void TestAcpAgyWire::commandCheck_stripButtonsAndNotices()
+{
+    Session s;
+    s.beAntigravity();
+    AcpSessionView view(s.model.get(), &s.conn, nullptr);
+    s.conn.setCommandCheckIntervalMsForTest(0);
+    auto *strip = view.findChild<AcpBackgroundTasksStrip *>(QStringLiteral("acpBackgroundTasksStrip"));
+    QVERIFY(strip);
+    s.prompt(QStringLiteral("build it"));
+    s.m_readLines = 1;
+    s.push(kHangStart);
+    QVERIFY(strip->isHidden()); // still in the foreground
+    QTRY_COMPARE(strip->items().size(), 1);
+    QVERIFY(strip->items().first().viaAgent);
+    QCOMPARE(strip->items().first().statusText, QStringLiteral("running"));
+
+    auto *check = strip->findChild<QToolButton *>(QStringLiteral("bgTaskCheck"));
+    QVERIFY(check);
+    check->click();
+    QVERIFY(s.promptTextOf(s.waitRequest("session/prompt")).contains(QStringLiteral("the user asked for this check")));
+    auto *stop = strip->findChild<QToolButton *>(QStringLiteral("bgTaskStop"));
+    QVERIFY(stop);
+    stop->click();
+    QVERIFY(s.promptTextOf(s.waitRequest("session/prompt")).contains(QStringLiteral("Stop this command now")));
+    // Both show as notices, never as something the user typed.
+    QCOMPARE(s.systemTexts().size(), 2);
+    QVERIFY(s.systemTexts().last().contains(QStringLiteral("python remote_build.py pull-src")));
+
+    s.push(kHangKilled);
+    QVERIFY(strip->items().isEmpty());
+    QVERIFY(!view.stopRunningCommand(QStringLiteral("call_hang")).isEmpty());
+}
+
+void TestAcpAgyWire::daemon_isNotWaitedFor()
+{
+    Session s;
+    s.beAntigravity();
+    s.enableCatchUp();
+    const int id = s.prompt(QStringLiteral("start the dev server"));
+    s.push(kDaemonStart);
+    s.push(kStartedText);
+    s.endPrompt(id);
+    QTRY_VERIFY(!s.model->isProcessing());
+    QVERIFY(s.call("call_dev").backgroundRunning); // shown
+    QVERIFY(!s.conn.agentWorkPending());           // a goal or team turn goes on
+    QVERIFY(!s.conn.catchUpArmed());
+
+    // agy 1.6.1 reports its end with no prompt out: a wake-up turn that ends.
+    s.conn.setWakeIdleEndDelayMsForTest(50);
+    s.push(kDaemonDone);
+    s.push(kPacketsText);
+    QVERIFY(!s.call("call_dev").backgroundRunning);
+    QTRY_VERIFY(!s.model->isProcessing());
+
+    // A daemon started in a wake-up turn does not hold that turn open.
+    s.push(kStartedText);
+    s.push(kDaemonStart);
+    QVERIFY(s.model->isProcessing());
+    QTRY_VERIFY(!s.model->isProcessing());
+    QVERIFY(s.call("call_dev").backgroundRunning);
+}
+
+void TestAcpAgyWire::catchUp_neverOnAgyThatStreamsWakeUps()
+{
+    for (const auto &[version, arms] : {std::pair{"1.5.28", true}, std::pair{"1.6.1", false}, std::pair{"1.10.0", false}}) {
+        Session s;
+        s.handshake(QLatin1String(version));
+        s.conn.setCatchUpTimingForTest(10, 150);
+        const int id = s.prompt(QStringLiteral("go"));
+        QVERIFY(id > 0);
+        s.push(kPingStart);
+        s.endPrompt(id);
+        QTRY_VERIFY(!s.model->isProcessing());
+        QCOMPARE(s.conn.catchUpArmed(), arms);
+    }
+}
+
+void TestAcpAgyWire::catchUp_noLoadWhileAWakeUpTurnRunsACommand()
+{
+    Session s;
+    s.beAntigravity();
+    s.enableCatchUp();
+    const int id = s.prompt(QStringLiteral("start ping in the background"));
+    s.push(kPingStart);
+    s.endPrompt(id);
+    QTRY_VERIFY(!s.model->isProcessing());
+    QVERIFY(s.conn.catchUpArmed());
+    s.answer(s.waitRequest("session/list"), s.listResult(QStringLiteral("2026-12-22T10:00:00Z"))); // baseline
+    const QJsonObject list = s.waitRequest("session/list");
+    QVERIFY(!list.isEmpty());
+    // The agent runs another command by itself before the answer comes.
+    s.push(kHangStart);
+    s.answer(list, s.listResult(QStringLiteral("2026-12-22T10:00:09Z")));
+    QTest::qWait(100);
+    QVERIFY(s.takeRequest("session/load").isEmpty()); // it would kill that command
 }
 
 QTEST_MAIN(TestAcpAgyWire)

@@ -369,6 +369,10 @@ void AcpTeamManager::wire(const QString &sessionId)
                      [this, sessionId](const AcpProtocol::AcpPermissionRequest &req) {
                          onPermissionRequested(sessionId, req.title);
                      });
+    wires << connect(conn, &AcpConnection::commandOverdue, this,
+                     [this, sessionId](const AcpCommandWatch::Command &command) {
+                         onCommandOverdue(sessionId, command);
+                     });
 
     QPointer<AcpTeamManager> guard(this);
     const QString runId = b.runId;
@@ -1008,6 +1012,25 @@ void AcpTeamManager::onPermissionRequested(const QString &sessionId, const QStri
         title.isEmpty() ? tr("%1 is waiting for permission").arg(b.participant)
                         : tr("%1 is waiting for permission: %2").arg(b.participant, title),
         QLatin1String(kMarkerTeamPermission));
+}
+
+void AcpTeamManager::onCommandOverdue(const QString &sessionId, const AcpCommandWatch::Command &command)
+{
+    const Binding b = m_bindings.value(sessionId);
+    const std::shared_ptr<Run> run = m_runs.value(b.runId);
+    if (!run || b.participant == kOrchestrator)
+        return;
+    const qint64 now = nowMs();
+    apply(*run, run->router.sendNotice(
+                    kOrchestrator,
+                    QStringLiteral("%1 has been running this command for %2, and it is still running after %3 checks: "
+                                   "`%4`. It may be stuck, or only slow. Messages to %1 are delivered after its turn, "
+                                   "so do not wait for an answer about it: tell the user, who can stop it in %1's "
+                                   "chat, and go on with what does not depend on it.")
+                        .arg(b.participant, AcpCommandWatch::durationLabel(now - command.startedAtMs))
+                        .arg(command.checks)
+                        .arg(command.command),
+                    now));
 }
 
 void AcpTeamManager::publish(Run &run)

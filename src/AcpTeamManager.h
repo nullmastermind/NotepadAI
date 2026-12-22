@@ -24,6 +24,7 @@
 #include <memory>
 
 #include "AcpTeam.h"
+#include "AcpCommandWatch.h"
 #include "AcpTeamRouter.h"
 
 class AcpAgentManager;
@@ -159,6 +160,9 @@ private:
     void finishTurn(Run &run, const QString &participant);
     void onAgentExited(const QString &sessionId);
     void onPermissionRequested(const QString &sessionId, const QString &title);
+    // A member's command outlived the checks (Command check): the
+    // orchestrator is told, since the member's turn may never end by itself.
+    void onCommandOverdue(const QString &sessionId, const AcpCommandWatch::Command &command);
 
     void apply(Run &run, const AcpTeamRouter::Outcome &outcome);
     void deliver(Run &run, const QString &participant);

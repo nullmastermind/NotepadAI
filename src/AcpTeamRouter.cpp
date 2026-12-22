@@ -185,6 +185,25 @@ void AcpTeamRouter::addNote(const QString &to, const QString &text, qint64 nowMs
     deliverTo(record(m), &ignored);
 }
 
+AcpTeamRouter::Outcome AcpTeamRouter::sendNotice(const QString &to, const QString &text, qint64 nowMs)
+{
+    Outcome out;
+    if (!isParticipant(to) || text.trimmed().isEmpty()) {
+        out.error = QStringLiteral("no such participant, or nothing to say");
+        return out;
+    }
+    Message m;
+    m.atMs = nowMs;
+    m.from = kNotepadAi;
+    m.to = to;
+    m.body = text;
+    m.notice = true;
+    const Message &kept = record(m);
+    deliverTo(kept, &out);
+    out.sent.append(kept);
+    return out;
+}
+
 bool AcpTeamRouter::requestReset(const QString &name)
 {
     if (name == kOrchestrator || !isParticipant(name))

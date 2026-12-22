@@ -12,6 +12,7 @@ qt_add_executable(NotepadAI
 	AcpErrorClassifier.h
 	AcpHistoryStore.h
 	AcpOpenSessions.h
+	AcpCommandWatch.h
 	AcpPrewalk.h
 	AcpPromptQueue.h
 	AcpScheduledJobs.h

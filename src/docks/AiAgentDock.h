@@ -280,6 +280,9 @@ private:
     bool slotBusy(const Slot &slot) const;
     bool slotWorking(const Slot &slot) const;
     bool slotWaiting(const Slot &slot) const;
+    // Wears the red dot: waiting on the user, or a command of its agent may be
+    // stuck and the user has not looked yet.
+    bool slotNeedsLook(const Slot &slot) const;
     void syncSlotBusy(Slot &slot);
     bool tryCloseSlot(int index);
     void detachSlotAt(int index);

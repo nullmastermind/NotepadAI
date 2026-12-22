@@ -35,6 +35,7 @@
 #include <optional>
 #include <vector>
 
+#include "AcpCommandWatch.h"
 #include "AcpDiffStat.h"
 #include "AcpErrorClassifier.h"
 #include "AcpPrewalk.h"
@@ -144,6 +145,13 @@ public:
     // permission request is unanswered. A form cancelled because nobody is
     // there to answer (unattended session) does not count.
     bool isWaitingForUser() const;
+    // Command check (agy): ask the agent about the commands it runs, or to
+    // stop one. Same as the strip's buttons; an error text when it cannot.
+    QString checkRunningCommands(const QStringList &toolCallIds = {});
+    QString stopRunningCommand(const QString &toolCallId);
+    // A command outlived the automatic checks while this chat was not on
+    // screen: its session number wears the dot until the user looks.
+    bool hasUnseenOverdueCommand() const { return m_overdueUnseen; }
     // The session shown (the Control API reads the transcript from it).
     const AcpSessionModel *sessionModel() const { return m_model; }
 
@@ -281,6 +289,8 @@ signals:
     void promptQueueChanged();
     // isWaitingForUser() flipped.
     void waitingChanged(bool waiting);
+    // hasUnseenOverdueCommand() flipped.
+    void overdueCommandChanged();
 
 private slots:
     void onShowDebugLogClicked();
@@ -291,6 +301,7 @@ private slots:
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void changeEvent(QEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onMessageAppended(int idx);
@@ -419,6 +430,10 @@ private:
     void updateSendButton();
     void refreshQueueStrip();
     void refreshBackgroundTasksStrip();
+    void onRunningCommandsChanged();
+    void onCommandsChecked(const QVector<AcpCommandWatch::Command> &commands);
+    void onCommandOverdue(const AcpCommandWatch::Command &command);
+    void setOverdueUnseen(bool unseen);
     void scheduleFlushQueuedPrompt();
     void flushQueuedPrompt();
     // Claude Code `/advisor`: the button is shown only while the agent advertises
@@ -717,6 +732,7 @@ private:
     QString m_carryNote;
     bool m_scheduledUnattended = false;
     bool m_lastWaiting = false; // what waitingChanged last reported
+    bool m_overdueUnseen = false;
 
     bool m_updatingSelectors = false;
 

@@ -114,6 +114,7 @@ private slots:
     void router_pendingSenders();
     void router_loopNoticeEveryN();
     void router_loopNoticeOffAndUserReset();
+    void router_sendNoticeStartsATurnAndCountsNothing();
     void router_refusesBadSends();
     void router_preambles();
     void router_preamblesKeepMultiLineJobs();
@@ -840,6 +841,19 @@ void TestAcpTeam::router_loopNoticeEveryN()
     r.send(QStringLiteral("backend"), QStringLiteral("tester"), QStringLiteral("4"), kNow);
     r.send(QStringLiteral("backend"), QStringLiteral("tester"), QStringLiteral("5"), kNow);
     QCOMPARE(r.send(QStringLiteral("backend"), QStringLiteral("tester"), QStringLiteral("6"), kNow).sent.size(), 1);
+}
+
+void TestAcpTeam::router_sendNoticeStartsATurnAndCountsNothing()
+{
+    AcpTeamRouter r(sampleTeam());
+    const auto out = r.sendNotice(QStringLiteral("orchestrator"), QStringLiteral("a command may be stuck"), kNow);
+    QCOMPARE(out.wake, QStringList{QStringLiteral("orchestrator")});
+    QVERIFY(r.hasDeliverable(QStringLiteral("orchestrator")));
+    QCOMPARE(r.sinceUser(), 0);
+    const auto delivery = r.takeDelivery(QStringLiteral("orchestrator"));
+    QVERIFY(delivery);
+    QVERIFY(delivery->wire.contains(QStringLiteral("a command may be stuck")));
+    QVERIFY(!r.sendNotice(QStringLiteral("nobody"), QStringLiteral("x"), kNow).error.isEmpty());
 }
 
 void TestAcpTeam::router_loopNoticeOffAndUserReset()

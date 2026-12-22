@@ -207,6 +207,29 @@
          <item row="1" column="1">
           <widget class="QComboBox" name="autoApproveCombo"/>
          </item>
+         <item row="2" column="0">
+          <widget class="QLabel" name="commandCheckLabel">
+           <property name="text">
+            <string>Check stuck commands after:</string>
+           </property>
+           <property name="buddy">
+            <cstring>commandCheckSpin</cstring>
+           </property>
+          </widget>
+         </item>
+         <item row="2" column="1">
+          <widget class="QSpinBox" name="commandCheckSpin">
+           <property name="toolTip">
+            <string>Antigravity only. When the agent has been silent this long with a command running, it is asked whether the command is stuck. Commands are never stopped automatically.</string>
+           </property>
+           <property name="specialValueText">
+            <string>Never</string>
+           </property>
+           <property name="suffix">
+            <string> min</string>
+           </property>
+          </widget>
+         </item>
         </layout>
        </item>
       </layout>
@@ -253,6 +276,7 @@
   <tabstop>moveDownButton</tabstop>
   <tabstop>defaultAgentCombo</tabstop>
   <tabstop>autoApproveCombo</tabstop>
+  <tabstop>commandCheckSpin</tabstop>
  </tabstops>
  <resources/>
  <connections>

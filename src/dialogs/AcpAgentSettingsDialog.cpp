@@ -17,6 +17,7 @@
  */
 
 #include "AcpAgentSettingsDialog.h"
+#include "AcpCommandWatch.h"
 #include "AcpTeamSettingsPage.h"
 #include "ui_AcpAgentSettingsDialog.h"
 
@@ -515,6 +516,18 @@ AcpAgentSettingsDialog::AcpAgentSettingsDialog(AcpAgentRegistry *registry,
         this, &AcpAgentSettingsDialog::onDefaultAgentIndexChanged);
     connect(ui->autoApproveCombo, qOverload<int>(&QComboBox::currentIndexChanged),
         this, &AcpAgentSettingsDialog::onAutoApproveIndexChanged);
+
+    ui->commandCheckLabel->setVisible(m_appSettings != nullptr);
+    ui->commandCheckSpin->setVisible(m_appSettings != nullptr);
+    if (m_appSettings) {
+        ui->commandCheckSpin->setRange(0, AcpCommandWatch::kMaxCheckMinutes);
+        ui->commandCheckSpin->setValue(m_appSettings->commandCheckMinutes());
+        connect(ui->commandCheckSpin, &QSpinBox::editingFinished, this, [this]() {
+            const int minutes = ui->commandCheckSpin->value();
+            if (minutes != m_appSettings->commandCheckMinutes())
+                m_appSettings->setCommandCheckMinutes(minutes);
+        });
+    }
 
     if (m_registry) {
         connect(m_registry, &AcpAgentRegistry::changed,

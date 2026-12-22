@@ -25,6 +25,9 @@
 
 #include <cstdint>
 
+class QLabel;
+class QTimer;
+class QToolButton;
 class QVBoxLayout;
 
 // Compact composer-adjacent strip listing live background work across all ACP
@@ -48,6 +51,11 @@ public:
         QString statusText;  // e.g. "running", "watching", "scheduled", "recurring"
         QString tooltip;     // full untruncated detail on hover
         bool canStop = false;
+        // Commands the agent itself is asked about (agy): ACP has no call to
+        // stop one, so Check and Stop send it a prompt instead.
+        bool viaAgent = false;
+        bool attention = false;  // needs a look: the status reads in full text colour
+        qint64 startedAtMs = 0;  // epoch ms; > 0 shows the elapsed time after the status
 
         bool operator==(const Item &) const = default;
     };
@@ -60,12 +68,33 @@ public:
 
 signals:
     void stopRequested(const QString &taskId);
+    // `viaAgent` rows, by tool call id.
+    void agentCheckRequested(const QString &toolCallId);
+    void agentStopRequested(const QString &toolCallId);
     void toolCallActivated(const QString &toolCallId);
 
+protected:
+    void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
+
 private:
+    struct ElapsedLabel
+    {
+        QLabel *label = nullptr;
+        QString statusText;
+        qint64 startedAtMs = 0;
+    };
+
     void clearRows();
+    QToolButton *addButton(QWidget *row, const char *objectName, const QString &text, const QString &toolTip);
+    // Minutes are the finest unit shown, so the labels tick twice a minute and
+    // only while the strip is on screen.
+    void refreshElapsed();
+    void updateTicking();
 
     QVector<Item> m_items;
+    QVector<ElapsedLabel> m_elapsed; // visible rows with a start time
+    QTimer *m_tick = nullptr;
     QVBoxLayout *m_listLayout = nullptr;
 };
 

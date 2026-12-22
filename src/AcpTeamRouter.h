@@ -96,6 +96,9 @@ public:
     int startOver(qint64 nowMs);
     // A NotepadAI note for `to` that rides on its next delivery.
     void addNote(const QString &to, const QString &text, qint64 nowMs);
+    // A NotepadAI notice that starts a turn of its own when `to` is idle (a
+    // member's command may be stuck: nobody else would move the run on).
+    Outcome sendNotice(const QString &to, const QString &text, qint64 nowMs);
 
     // Waiting messages that should start a turn (passive notes do not).
     bool hasDeliverable(const QString &name) const;

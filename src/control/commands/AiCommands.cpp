@@ -273,6 +273,20 @@ QJsonObject sessionJson(AiAgentDock *dock, const QString &sessionId, bool detail
                                      {QStringLiteral("canStop"), t.canStop}});
         if (!tasks.isEmpty())
             o.insert(QStringLiteral("tasks"), tasks);
+        QJsonArray running;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        for (const AcpCommandWatch::Command &c : conn->runningCommands()) {
+            if (c.startedAtMs == 0)
+                continue; // waits for its permission
+            running.append(QJsonObject{{QStringLiteral("id"), c.toolCallId},
+                                       {QStringLiteral("command"), c.command},
+                                       {QStringLiteral("runningSec"), (now - c.startedAtMs) / 1000},
+                                       {QStringLiteral("checks"), c.checks},
+                                       {QStringLiteral("overdue"), c.overdue},
+                                       {QStringLiteral("daemon"), c.daemon}});
+        }
+        if (!running.isEmpty())
+            o.insert(QStringLiteral("runningCommands"), running);
         QJsonArray jobs;
         for (const AcpProtocol::AcpScheduledJob &j : conn->scheduledJobs()) {
             using K = AcpProtocol::AcpScheduledJob::Kind;
@@ -908,6 +922,57 @@ void Registrar::ai()
             showSession(ctx, dock, id);
             conn->stopBackgroundTask(taskId);
             ctx.ok({{QStringLiteral("session"), id}, {QStringLiteral("stopped"), taskId}});
+        });
+
+    add(QStringLiteral("ai.checkCommand"),
+        QStringLiteral("Ask an Antigravity session's agent whether a command it runs is stuck (the background strip's "
+                       "Check); it stops the ones that are. ai.state lists them under runningCommands"), true,
+        {sessionArgSpec(), optional(QStringLiteral("id"), ArgType::String,
+                                    QStringLiteral("id from ai.state runningCommands; omitted: all but the daemons"))},
+        [sessionArg, showSession, idOf](const CommandContext &ctx) {
+            AiAgentDock *dock = nullptr;
+            AcpSessionView *view = sessionArg(ctx, &dock);
+            if (!view)
+                return;
+            const QString id = idOf(dock, view);
+            const QString command = ctx.str(QStringLiteral("id"));
+            const AcpConnection *conn = dock->connectionFor(id);
+            if (!command.isEmpty() && (!conn || !conn->runningCommand(command))) {
+                ctx.fail(404, QStringLiteral("no running command %1; ai.state lists them under runningCommands").arg(command));
+                return;
+            }
+            const QString error = view->checkRunningCommands(command.isEmpty() ? QStringList() : QStringList{command});
+            if (!error.isEmpty()) {
+                ctx.fail(409, error);
+                return;
+            }
+            showSession(ctx, dock, id);
+            ctx.ok(sessionJson(dock, id, false));
+        });
+
+    add(QStringLiteral("ai.stopCommand"),
+        QStringLiteral("Ask an Antigravity session's agent to stop one command it runs and leave the others (the "
+                       "background strip's ×); ai.cancel would stop all of them"), true,
+        {sessionArgSpec(), required(QStringLiteral("id"), ArgType::String,
+                                    QStringLiteral("id from ai.state runningCommands"))},
+        [sessionArg, showSession, idOf](const CommandContext &ctx) {
+            AiAgentDock *dock = nullptr;
+            AcpSessionView *view = sessionArg(ctx, &dock);
+            if (!view)
+                return;
+            const QString id = idOf(dock, view);
+            const QString command = ctx.str(QStringLiteral("id"));
+            const AcpConnection *conn = dock->connectionFor(id);
+            if (!conn || !conn->runningCommand(command)) {
+                ctx.fail(404, QStringLiteral("no running command %1; ai.state lists them under runningCommands").arg(command));
+                return;
+            }
+            if (const QString error = view->stopRunningCommand(command); !error.isEmpty()) {
+                ctx.fail(409, error);
+                return;
+            }
+            showSession(ctx, dock, id);
+            ctx.ok(sessionJson(dock, id, false));
         });
 
     add(QStringLiteral("ai.retry"),

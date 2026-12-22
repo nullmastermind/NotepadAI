@@ -568,6 +568,13 @@ target_sources(test_acp_prewalk PRIVATE
 )
 add_test(NAME AcpPrewalk COMMAND test_acp_prewalk)
 
+# --- AcpCommandWatch: when to ask agy about a command that may be stuck ---
+qt_add_executable(test_acp_command_watch test_acp_command_watch.cpp)
+target_include_directories(test_acp_command_watch PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_acp_command_watch PRIVATE Qt6::Core Qt6::Test)
+target_sources(test_acp_command_watch PRIVATE ${CMAKE_SOURCE_DIR}/src/AcpCommandWatch.h)
+add_test(NAME AcpCommandWatch COMMAND test_acp_command_watch)
+
 # --- AcpProtocol::acpExtractFrames: stdio newline-delimited JSON framing ---
 qt_add_executable(test_acp_jsonrpc_framing test_acp_jsonrpc_framing.cpp)
 target_include_directories(test_acp_jsonrpc_framing PRIVATE ${CMAKE_SOURCE_DIR}/src)

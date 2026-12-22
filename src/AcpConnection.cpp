@@ -38,6 +38,7 @@
 #include <QJsonObject>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
+#include <QVersionNumber>
 #include <QTextStream>
 #include <QTime>
 #include <QTimer>
@@ -227,6 +228,11 @@ AcpConnection::AcpConnection(QObject *parent)
     m_catchUpTimer->setSingleShot(true);
     connect(m_catchUpTimer, &QTimer::timeout, this, &AcpConnection::pollCatchUp);
 
+    // Fires only when a running command has something due; no polling.
+    m_commandTimer = new QTimer(this);
+    m_commandTimer->setSingleShot(true);
+    connect(m_commandTimer, &QTimer::timeout, this, &AcpConnection::onCommandTimer);
+
     m_sessionBusyRetryTimer = new QTimer(this);
     m_sessionBusyRetryTimer->setSingleShot(true);
     connect(m_sessionBusyRetryTimer, &QTimer::timeout, this, [this]() {
@@ -293,6 +299,7 @@ bool AcpConnection::hasMcpServer(QLatin1String name) const
 void AcpConnection::spawn(const AcpAgentDefinition &agent, const QString &workingDirectory)
 {
     m_agent = agent;
+    refreshAgentKind();
     m_workingDir = workingDirectory;
     m_dormant = false;
     m_resumePending = !m_resumeSessionId.isEmpty();
@@ -501,6 +508,7 @@ void AcpConnection::sendInitialize()
                     m_agentInfo.name = agentObj.value(QStringLiteral("name")).toString();
                     m_agentInfo.title = agentObj.value(QStringLiteral("title")).toString();
                     m_agentInfo.version = agentObj.value(QStringLiteral("version")).toString();
+                    refreshAgentKind();
                     m_capabilities = AcpProtocol::parseAgentCapabilities(r);
                     m_authMethods = AcpProtocol::parseAuthMethods(r);
                     if (m_resumeSessionId.isEmpty())
@@ -996,6 +1004,8 @@ void AcpConnection::cancelPrompt()
     // A cancelled turn may never close its tool calls. Drop them so a wake-up
     // turn (no session/prompt to answer) can still end.
     m_openToolCalls.clear();
+    if (m_commandWatch.turnEnded()) // agy kills them with the turn
+        emit runningCommandsChanged();
     QJsonObject params;
     params.insert(QStringLiteral("sessionId"), m_sessionId);
     sendNotification(AcpProtocol::kMethodSessionCancel, params);
@@ -1289,6 +1299,7 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
             m_advisorToolCallIds.insert(tc.id);
         }
         noteScheduledJobUpdate(update);
+        watchCommand(tc.id, tc.name, tc.status, tc.rawInput);
         trackToolCallStatus(tc.id, tc.status.isEmpty() ? QStringLiteral("pending") : tc.status);
         emit toolCallReceived(tc);
     } else if (kind == QLatin1String("tool_call_update")) {
@@ -1325,6 +1336,11 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
         const QJsonValue st = update.value(QStringLiteral("status"));
         const bool advisorFailed = st.toString() == QLatin1String("failed")
             && m_advisorToolCallIds.remove(u.id);
+        if (st.isString() && isAntigravity()) {
+            QJsonObject input = update.value(QStringLiteral("rawInput")).toObject();
+            AcpProtocol::normalizeAntigravityToolInput(input);
+            watchCommand(u.id, name.toString(), st.toString(), input);
+        }
         if (advisorFailed) {
             // The advisor ran (its answer is folded into the agent reply); only
             // the adapter lost the result block. Don't paint it as an error.
@@ -1937,6 +1953,9 @@ void AcpConnection::handleProcessFinished(int exitCode, QProcess::ExitStatus sta
     m_catchUp.afterLoad.clear();
     m_leftRunning.clear();
     m_toolStatus.clear();
+    m_commandTimer->stop();
+    if (m_commandWatch.clear())
+        emit runningCommandsChanged();
     // Background tasks die with their agent process.
     m_liveAsyncTasks.clear();
     emitAsyncTasksIfChanged();
@@ -1989,6 +2008,7 @@ void AcpConnection::endPrompt()
         return;
     if (m_openPrompts > 0)
         return;
+    releaseOpenDaemons();
     m_promptInFlight = false;
     emit promptEnded();
 }
@@ -2012,12 +2032,16 @@ void AcpConnection::notePromptClosed()
         // The session/prompt result is the agent's own end-of-turn verdict;
         // tool calls it left unclosed (cancelled, backgrounded) are stale.
         m_openToolCalls.clear();
+        if (m_commandWatch.turnEnded())
+            emit runningCommandsChanged();
         schedulePromptIdleEnd();
     }
 }
 
 void AcpConnection::noteStreamingActivity()
 {
+    if (!m_commandWatch.isEmpty()) // its timer re-checks this when it fires
+        m_commandWatch.noteActivity(QDateTime::currentMSecsSinceEpoch());
     if (!m_promptInFlight)
         beginPrompt();
     if (m_openPrompts == 0 && !m_busyRetryPending)
@@ -2139,7 +2163,13 @@ bool AcpConnection::agentWorkPending() const
 
 bool AcpConnection::hasOpenWork() const
 {
-    return !m_openToolCalls.isEmpty() || !m_pendingPermissions.isEmpty();
+    if (!m_pendingPermissions.isEmpty())
+        return true;
+    for (auto it = m_openToolCalls.cbegin(); it != m_openToolCalls.cend(); ++it) {
+        if (!m_commandWatch.isDaemon(it.key()))
+            return true;
+    }
+    return false;
 }
 
 void AcpConnection::markOpenToolCallsBackgrounded()
@@ -2150,12 +2180,165 @@ void AcpConnection::markOpenToolCallsBackgrounded()
         if (toolCallNotStarted(it.value()))
             continue; // waits for the user's next prompt, nothing to watch
         const QString &id = it.key();
-        m_leftRunning.insert(id);
+        // A daemon (agy's IsDaemon: a dev server) is meant to run on. Shown as
+        // running, but nobody waits for it: a goal or a team turn that did
+        // would wait for good.
+        if (!m_commandWatch.isDaemon(id))
+            m_leftRunning.insert(id);
         AcpProtocol::AcpToolCallUpdate u;
         u.id = id;
         u.backgrounded = true;
         emit toolCallUpdated(u);
     }
+}
+
+// A wake-up turn has no session/prompt result to mark what it leaves running,
+// and a daemon it started does not hold it open (hasOpenWork).
+void AcpConnection::releaseOpenDaemons()
+{
+    if (m_openToolCalls.isEmpty() || m_commandWatch.isEmpty())
+        return;
+    const QList<QString> open = m_openToolCalls.keys();
+    for (const QString &id : open) {
+        if (!m_commandWatch.isDaemon(id))
+            continue;
+        m_openToolCalls.remove(id);
+        AcpProtocol::AcpToolCallUpdate u;
+        u.id = id;
+        u.backgrounded = true;
+        emit toolCallUpdated(u);
+    }
+}
+
+// ---------- Command check -------------------------------------------------
+
+void AcpConnection::refreshAgentKind()
+{
+    m_isAntigravity = isAntigravityAgent(m_agent)
+        || m_agentInfo.name.startsWith(QLatin1String("Antigravity"), Qt::CaseInsensitive);
+    m_streamsOutsidePrompts = m_isAntigravity
+        && QVersionNumber::fromString(m_agentInfo.version) >= QVersionNumber(1, 6, 1);
+}
+
+void AcpConnection::setCommandCheckMinutes(int minutes)
+{
+    m_commandWatch.setIntervalMs(qint64(qBound(0, minutes, AcpCommandWatch::kMaxCheckMinutes))
+                                 * AcpCommandWatch::kMinuteMs);
+    rearmCommandTimer();
+}
+
+void AcpConnection::setCommandCheckIntervalMsForTest(qint64 ms)
+{
+    m_commandWatch.setIntervalMs(ms);
+    rearmCommandTimer();
+}
+
+void AcpConnection::watchCommand(const QString &toolCallId, const QString &name, const QString &status,
+                                 const QJsonObject &rawInput)
+{
+    if (!isAntigravity())
+        return;
+    if (m_commandWatch.note(toolCallId, name, status, rawInput, QDateTime::currentMSecsSinceEpoch()))
+        emit runningCommandsChanged();
+    rearmCommandTimer();
+}
+
+void AcpConnection::rearmCommandTimer()
+{
+    const qint64 next = m_commandWatch.nextDueMs();
+    if (next == 0) {
+        m_commandTimer->stop();
+        return;
+    }
+    const qint64 delay = std::clamp<qint64>(next - QDateTime::currentMSecsSinceEpoch(), 0,
+                                            (std::numeric_limits<int>::max)());
+    // Activity only moves a check later, and is not followed here: the timer
+    // fires at the old time, finds nothing due and is armed again.
+    if (!m_commandTimer->isActive() || m_commandTimer->remainingTime() > delay)
+        m_commandTimer->start(static_cast<int>(delay));
+}
+
+void AcpConnection::onCommandTimer()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const AcpCommandWatch::Due due = m_commandWatch.due(now);
+    // Receivers may drive this connection: copy what they are told about.
+    QVector<AcpCommandWatch::Command> overdue;
+    for (const QString &id : due.overdue) {
+        if (const AcpCommandWatch::Command *c = m_commandWatch.find(id))
+            overdue.append(*c);
+    }
+    if (due.listChanged)
+        emit runningCommandsChanged();
+    for (const AcpCommandWatch::Command &c : std::as_const(overdue))
+        emit commandOverdue(c);
+    if (!due.check.isEmpty()) {
+        const bool held = !m_promptInFlight || (m_commandCheckHold && m_commandCheckHold());
+        // Not now: the user has to answer something first. Look again after
+        // another full silence.
+        if (held || !checkCommands(due.check, /*byUser=*/false))
+            m_commandWatch.noteActivity(now);
+    }
+    rearmCommandTimer();
+}
+
+bool AcpConnection::sendAgentNote(const QString &text)
+{
+    if (m_sessionId.isEmpty() || !m_channel || !m_channel->isRunning() || m_busyRetryPending
+        || m_catchUp.loadInFlight || !m_pendingPermissions.isEmpty()) {
+        return false;
+    }
+    if (!m_promptInFlight) {
+        sendPrompt(text, {});
+        return true;
+    }
+    if (m_openPrompts == 0) {
+        // Into a wake-up turn: no prompt of ours is out, so this one's result
+        // is the turn's end (notePromptOpened would count the turn as another).
+        m_promptIdleEndTimer->stop();
+        m_openPrompts = 1;
+        m_turnHadOpenPrompt = true;
+    } else {
+        // agy answers the older prompt at once and goes on under this one.
+        notePromptOpened();
+    }
+    dispatchSessionPrompt(text, {});
+    return true;
+}
+
+bool AcpConnection::checkCommands(const QStringList &toolCallIds, bool byUser)
+{
+    QVector<AcpCommandWatch::Command> asked;
+    QStringList ids;
+    for (const AcpCommandWatch::Command &c : m_commandWatch.commands()) {
+        if (c.startedAtMs == 0 || (toolCallIds.isEmpty() ? c.daemon : !toolCallIds.contains(c.toolCallId)))
+            continue;
+        asked.append(c);
+        ids.append(c.toolCallId);
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (asked.isEmpty() || !sendAgentNote(AcpCommandWatch::checkPrompt(asked, byUser, now)))
+        return false;
+    appendDebugLog(QStringLiteral("command check: asked about %1 command(s)%2")
+                       .arg(asked.size())
+                       .arg(byUser ? QStringLiteral(" for the user") : QString()));
+    m_commandWatch.noteChecked(ids, !byUser, now);
+    rearmCommandTimer();
+    emit commandsChecked(asked, byUser);
+    return true;
+}
+
+bool AcpConnection::stopCommand(const QString &toolCallId)
+{
+    const AcpCommandWatch::Command *found = m_commandWatch.find(toolCallId);
+    if (!found || found->startedAtMs == 0)
+        return false;
+    const AcpCommandWatch::Command command = *found;
+    if (!sendAgentNote(AcpCommandWatch::stopPrompt(command)))
+        return false;
+    appendDebugLog(QStringLiteral("command check: asked to stop a command"));
+    emit commandStopRequested(command);
+    return true;
 }
 
 bool AcpConnection::questionAwaitsAnswer() const
@@ -2173,7 +2356,9 @@ bool AcpConnection::catchUpSupported() const
 
 void AcpConnection::armCatchUp()
 {
-    if (!catchUpSupported() || m_sessionId.isEmpty())
+    // agy >= 1.6.1 streams its wake-up turns, so there is nothing to catch up
+    // with, and a load would kill the commands that are running.
+    if (!catchUpSupported() || m_streamsOutsidePrompts || m_sessionId.isEmpty())
         return;
     m_catchUp.settledSinceMs = 0;
     m_catchUp.pollDelayMs = m_catchUpPollMs;
@@ -2229,8 +2414,9 @@ void AcpConnection::pollCatchUp()
 {
     if (!m_catchUp.armed || m_catchUp.listInFlight || m_catchUp.loadInFlight)
         return;
-    // A session/prompt in flight streams by itself.
-    if (m_openPrompts > 0 || m_busyRetryPending) {
+    // A session/prompt in flight streams by itself, and so does a turn with a
+    // call open: a load now could kill what it is running.
+    if (m_openPrompts > 0 || m_busyRetryPending || hasOpenWork()) {
         scheduleCatchUpPoll();
         return;
     }
@@ -2279,6 +2465,10 @@ void AcpConnection::requestCatchUpList(const QString &cursor, int page)
 
 void AcpConnection::onCatchUpUpdatedAt(const QString &updatedAt)
 {
+    if (hasOpenWork()) { // since the poll went out; see pollCatchUp
+        scheduleCatchUpPoll();
+        return;
+    }
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (m_catchUp.updatedAt.isEmpty()) {
         m_catchUp.updatedAt = updatedAt;
@@ -2396,11 +2586,10 @@ void AcpConnection::trackToolCallStatus(const QString &toolCallId, const QString
             }
             emitAsyncTasksIfChanged();
         }
-        if (m_openToolCalls.remove(toolCallId) && m_openToolCalls.isEmpty()
-            && m_openPrompts == 0 && !m_busyRetryPending) {
-            // Last open tool just closed: the turn may now go quiet and end.
+        // The last open tool just closed: the turn may now go quiet and end
+        // (schedulePromptIdleEnd checks that nothing else is open).
+        if (m_openToolCalls.remove(toolCallId))
             schedulePromptIdleEnd();
-        }
     } else {
         m_openToolCalls.insert(toolCallId, status);
     }

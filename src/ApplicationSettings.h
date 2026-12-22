@@ -256,6 +256,11 @@ signals:
 
     DEFINE_SETTING(SyncWorkspaceOnAiSwitch, syncWorkspaceOnAiSwitch, bool)
 
+    // Command check (Antigravity agents): minutes an agent may stay silent
+    // with a command running before NotepadAI asks it to look at the command.
+    // 0 = never. Storage key Ai/CommandCheckMinutes.
+    DEFINE_SETTING(CommandCheckMinutes, commandCheckMinutes, int)
+
     // Claude usage chip (menu-bar corner): show "% left" instead of "% used".
     // Storage key Ai/UsagePercentRemaining.
     DEFINE_SETTING(UsagePercentRemaining, usagePercentRemaining, bool)

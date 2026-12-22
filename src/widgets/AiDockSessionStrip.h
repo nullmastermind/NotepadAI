@@ -48,6 +48,9 @@ public:
         // The agent is blocked on the user (question form or permission
         // request): the number wears a red dot until it is answered.
         bool waiting = false;
+        // A command its agent runs outlived the checks, unseen by the user:
+        // the same dot, with its own tooltip line.
+        bool stuckCommand = false;
         QString lastUserPreview; // truncated last human prompt; empty = no tooltip
         QString name;            // the session's name (Rename…), else the agent's title; empty = none
 

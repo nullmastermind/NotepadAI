@@ -283,6 +283,8 @@ void AiAgentDock::wireSlotSignals(Slot &slot)
     if (slot.view) {
         connect(slot.view, &AcpSessionView::waitingChanged,
                 this, &AiAgentDock::onWorkChanged, Qt::UniqueConnection);
+        connect(slot.view, &AcpSessionView::overdueCommandChanged,
+                this, &AiAgentDock::onWorkChanged, Qt::UniqueConnection);
     }
     if (slot.view) {
         connect(slot.view, &AcpSessionView::retryRequested,
@@ -819,7 +821,7 @@ AiAgentDock::ProjectMark AiAgentDock::projectMark() const
         // A raised dock already shows each number's own fill and dot.
         if (!raised && slotWorking(slot))
             working = true;
-        if (!raised && slotWaiting(slot))
+        if (!raised && slotNeedsLook(slot))
             waiting = true;
     }
     if (waiting)
@@ -890,6 +892,11 @@ bool AiAgentDock::isSessionWaiting(const QString &sessionId) const
 bool AiAgentDock::slotWaiting(const Slot &slot) const
 {
     return slot.view && slot.view->isWaitingForUser();
+}
+
+bool AiAgentDock::slotNeedsLook(const Slot &slot) const
+{
+    return slotWaiting(slot) || (slot.view && slot.view->hasUnseenOverdueCommand());
 }
 
 bool AiAgentDock::slotWorking(const Slot &slot) const
@@ -1565,6 +1572,7 @@ void AiAgentDock::pushStripSnapshots()
                     snap.busySinceMs = slot.busySinceMs;
             }
             snap.waiting = snap.waiting || (slotWaiting(slot) && !(raised && i == m_current));
+            snap.stuckCommand = snap.stuckCommand || (slot.view && slot.view->hasUnseenOverdueCommand());
             snap.activity = snap.activity || slot.hasActivity;
         }
         // A team's number speaks for its orchestrator, named after the team.
@@ -1974,7 +1982,7 @@ void AiAgentDock::refreshTeamTabs()
         }
         const Slot &slot = m_slots.at(s);
         // The open session of a panel on screen shows its own prompt: no dot.
-        const bool waiting = slotWaiting(slot) && !(sessionOnScreen && s == m_current);
+        const bool waiting = slotNeedsLook(slot) && !(sessionOnScreen && s == m_current);
         const ProjectMark mark = waiting             ? ProjectMark::Waiting
                                : slotWorking(slot)   ? ProjectMark::Working
                                : slot.hasActivity    ? ProjectMark::Activity
@@ -1984,7 +1992,8 @@ void AiAgentDock::refreshTeamTabs()
         m_teamTabs->setTabTextColor(t, QColor()); // the style's colour
         QString tip = agent.name;
         if (mark == ProjectMark::Waiting)
-            tip += QLatin1Char('\n') + tr("Waiting for your answer");
+            tip += QLatin1Char('\n') + (slotWaiting(slot) ? tr("Waiting for your answer")
+                                                          : tr("A command may be stuck"));
         else if (mark == ProjectMark::Working)
             tip += QLatin1Char('\n') + tr("Working");
         else if (mark == ProjectMark::Activity)

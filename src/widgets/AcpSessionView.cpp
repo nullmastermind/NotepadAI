@@ -95,6 +95,9 @@
 
 namespace {
 
+// Notices about the commands the agent runs (Command check).
+constexpr char kMarkerCommandCheck[] = "command-check";
+
 // A grill_me ask call rejected by the server (the agent sees why and retries) or
 // cancelled: no form.
 bool grillMeCallDropped(const QString &status)
@@ -859,6 +862,16 @@ void AcpSessionView::buildUi()
         if (m_connection)
             m_connection->stopBackgroundTask(taskId);
     });
+    connect(m_backgroundTasksStrip, &AcpBackgroundTasksStrip::agentCheckRequested, this,
+            [this](const QString &toolCallId) {
+        if (const QString error = checkRunningCommands({toolCallId}); !error.isEmpty())
+            setBanner(error, BannerKind::Warning);
+    });
+    connect(m_backgroundTasksStrip, &AcpBackgroundTasksStrip::agentStopRequested, this,
+            [this](const QString &toolCallId) {
+        if (const QString error = stopRunningCommand(toolCallId); !error.isEmpty())
+            setBanner(error, BannerKind::Warning);
+    });
     connect(m_backgroundTasksStrip, &AcpBackgroundTasksStrip::toolCallActivated, this,
             [this](const QString &toolCallId) {
         AcpToolCallCard *card = toolCallCard(toolCallId);
@@ -999,6 +1012,22 @@ void AcpSessionView::wireSignals()
                 this, &AcpSessionView::onRequestFailed);
         connect(m_connection, &AcpConnection::scheduledJobsChanged,
                 this, &AcpSessionView::onScheduledJobsChanged);
+        connect(m_connection, &AcpConnection::runningCommandsChanged,
+                this, &AcpSessionView::onRunningCommandsChanged);
+        connect(m_connection, &AcpConnection::commandsChecked,
+                this, [this](const QVector<AcpCommandWatch::Command> &commands, bool) { onCommandsChecked(commands); });
+        connect(m_connection, &AcpConnection::commandStopRequested,
+                this, [this](const AcpCommandWatch::Command &command) {
+            if (m_model)
+                m_model->appendSystemMessage(tr("Asked the agent to stop: %1").arg(command.command),
+                                             QLatin1String(kMarkerCommandCheck));
+        });
+        connect(m_connection, &AcpConnection::commandOverdue, this, &AcpSessionView::onCommandOverdue);
+        // The user's answers come first: a question about a command would send
+        // the agent on without them.
+        m_connection->setCommandCheckHold([guard = QPointer<const AcpSessionView>(this)]() {
+            return guard && guard->isWaitingForUser();
+        });
         // The last task ended and no wake-up came: the turn is over.
         connect(m_connection, &AcpConnection::backgroundIdle,
                 this, [this]() { releaseWorkHeldFold(); });
@@ -4372,6 +4401,87 @@ void AcpSessionView::onScheduledJobsChanged()
     releaseWorkHeldFold(); // a Monitor watch expired or was stopped
 }
 
+// ---------- Command check -------------------------------------------------
+
+void AcpSessionView::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    setOverdueUnseen(false);
+}
+
+void AcpSessionView::setOverdueUnseen(bool unseen)
+{
+    if (m_overdueUnseen == unseen)
+        return;
+    m_overdueUnseen = unseen;
+    emit overdueCommandChanged();
+}
+
+void AcpSessionView::onRunningCommandsChanged()
+{
+    refreshBackgroundTasksStrip();
+    if (!m_connection)
+        return;
+    const QVector<AcpCommandWatch::Command> &commands = m_connection->runningCommands();
+    if (std::none_of(commands.cbegin(), commands.cend(),
+                     [](const AcpCommandWatch::Command &c) { return c.overdue; }))
+        setOverdueUnseen(false);
+}
+
+void AcpSessionView::onCommandsChecked(const QVector<AcpCommandWatch::Command> &commands)
+{
+    if (!m_model || commands.isEmpty())
+        return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QStringList list;
+    list.reserve(commands.size());
+    for (const AcpCommandWatch::Command &c : commands) {
+        list.append(QStringLiteral("%1 (%2)").arg(c.command,
+                                                  AcpCommandWatch::durationLabel(now - c.startedAtMs)));
+    }
+    m_model->appendSystemMessage(tr("Asked the agent whether these are stuck: %1").arg(list.join(QStringLiteral(", "))),
+                                 QLatin1String(kMarkerCommandCheck));
+}
+
+void AcpSessionView::onCommandOverdue(const AcpCommandWatch::Command &command)
+{
+    if (!m_model)
+        return;
+    m_model->appendSystemMessage(
+        tr("Still running after %1 checks: %2 (%3). If it is stuck, stop it with × below the message box.")
+            .arg(command.checks)
+            .arg(command.command, AcpCommandWatch::durationLabel(QDateTime::currentMSecsSinceEpoch()
+                                                                 - command.startedAtMs)),
+        QLatin1String(kMarkerCommandCheck));
+    if (control::events::wanted())
+        control::events::publish(QStringLiteral("chat.commandOverdue"),
+                                 {{QStringLiteral("session"), m_model->sessionId()},
+                                  {QStringLiteral("call"), command.toolCallId},
+                                  {QStringLiteral("command"), command.command}});
+    if (!isVisible())
+        setOverdueUnseen(true);
+}
+
+QString AcpSessionView::checkRunningCommands(const QStringList &toolCallIds)
+{
+    if (!m_connection || m_connection->runningCommands().isEmpty())
+        return tr("The agent is running no command.");
+    if (!m_connection->checkCommands(toolCallIds, /*byUser=*/true))
+        return tr("The agent cannot be asked now. Answer its permission request first, or restart it if it exited.");
+    return {};
+}
+
+QString AcpSessionView::stopRunningCommand(const QString &toolCallId)
+{
+    if (!m_connection || m_connection->runningCommands().isEmpty())
+        return tr("The agent is running no command.");
+    if (!m_connection->runningCommand(toolCallId))
+        return tr("That command is not running any more.");
+    if (!m_connection->stopCommand(toolCallId))
+        return tr("The agent cannot be asked now. Answer its permission request first, or restart it if it exited.");
+    return {};
+}
+
 void AcpSessionView::refreshBackgroundTasksStrip()
 {
     if (!m_backgroundTasksStrip)
@@ -4389,7 +4499,24 @@ void AcpSessionView::refreshBackgroundTasksStrip()
 
     QSet<QString> listedAirTasks;
     if (m_model) {
-        const auto runningCalls = m_model->backgroundRunningToolCalls();
+        auto runningCalls = m_model->backgroundRunningToolCalls();
+        // agy holds the turn open for the commands it runs in the background,
+        // so the model does not count them as left running: add them.
+        const auto listed = [&runningCalls](const QString &id) {
+            return std::any_of(runningCalls.cbegin(), runningCalls.cend(),
+                               [&id](const AcpProtocol::AcpToolCall &tc) { return tc.id == id; });
+        };
+        if (m_connection) {
+            for (const AcpCommandWatch::Command &c : m_connection->runningCommands()) {
+                if (!c.listed || listed(c.toolCallId))
+                    continue;
+                const auto it = m_model->toolCalls().constFind(c.toolCallId);
+                if (it == m_model->toolCalls().constEnd())
+                    continue;
+                runningCalls.append(it.value());
+                runningCalls.last().startedAtMs = c.startedAtMs; // without the permission wait
+            }
+        }
         items.reserve(runningCalls.size() + airTasks.size());
         for (const auto &tc : runningCalls) {
             AcpBackgroundTasksStrip::Item item;
@@ -4404,6 +4531,14 @@ void AcpSessionView::refreshBackgroundTasksStrip()
             if (item.title.isEmpty())
                 item.title = tc.title.isEmpty() ? tc.name : tc.title;
             item.statusText = tr("running");
+            item.startedAtMs = tc.startedAtMs;
+            if (const auto *command = m_connection ? m_connection->runningCommand(tc.id) : nullptr) {
+                item.viaAgent = true;
+                if (command->overdue) {
+                    item.attention = true;
+                    item.statusText = tr("may be stuck");
+                }
+            }
             if (const auto *air = airByToolCall.value(tc.id, nullptr)) {
                 item.stopTaskId = air->taskId;
                 item.canStop = air->canStop;

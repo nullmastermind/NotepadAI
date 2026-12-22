@@ -640,6 +640,11 @@ void AcpAgentManager::wireConnectionToModel(AcpConnection *conn, AcpSessionModel
 {
     if (m_scheduledNextFire)
         conn->setScheduledNextFireProvider(m_scheduledNextFire);
+    if (m_settings) {
+        conn->setCommandCheckMinutes(m_settings->commandCheckMinutes());
+        connect(m_settings, &ApplicationSettings::commandCheckMinutesChanged, conn,
+                &AcpConnection::setCommandCheckMinutes);
+    }
     connect(conn, &AcpConnection::initialized,
             model, &AcpSessionModel::onInitialized);
     // Restored sessions and Switch agent resume the agent's own session id.

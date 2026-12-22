@@ -81,6 +81,7 @@ api -d '{"command":"terminal.state","args":{"tab":7},"until":{"taskState":["succ
 `GET /events` streams `event: <name>` / `data: <json>` lines (each `data` has `seq` and `time`):
 
 - `chat.turnStarted`, `chat.turnEnded`, `chat.waitingForUser` (`session`)
+- `chat.commandOverdue`: an Antigravity agent's command is still running after two automatic checks (`session`, `call`, `command`); `ai.stopCommand` with that `call` as `id` stops it
 - `terminal.taskExited`, `terminal.exited` (`tab`, `exitCode`)
 - `team.message`: a team run's message, auto reply or NotepadAI note (`run`, `serial`, `from`, `to`, `body`, `autoReply`, `notice`, `fresh`: the orchestrator started the recipient over in a new chat)
 - `action`: each command an external agent ran (`op`, `label`, `ok`, `args`)

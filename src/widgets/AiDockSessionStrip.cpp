@@ -145,7 +145,7 @@ QColor AiDockSessionStrip::attentionColor()
 
 bool AiDockSessionStrip::waitingAt(int index) const
 {
-    return index >= 0 && index < m_snapshots.size() && m_snapshots.at(index).waiting;
+    return index >= 0 && index < m_snapshots.size() && (m_snapshots.at(index).waiting || m_snapshots.at(index).stuckCommand);
 }
 
 void AiDockSessionStrip::hideEvent(QHideEvent *event)
@@ -442,6 +442,8 @@ QString AiDockSessionStrip::tooltipFor(int index) const
     // Colour is never the only carrier of meaning (ui-dna).
     if (snap.waiting)
         lines.append(tr("Waiting for your answer"));
+    if (snap.stuckCommand)
+        lines.append(tr("A command may be stuck"));
     if (!snap.lastUserPreview.isEmpty())
         lines.append(snap.lastUserPreview);
     return lines.join(QLatin1Char('\n'));
