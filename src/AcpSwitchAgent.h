@@ -43,6 +43,7 @@ enum class Block : std::uint8_t {
     WaitingForUser,      // question form or permission request
     BackgroundWork,      // background tasks or a Monitor watch
     PromptsQueued,
+    ScheduledWork,       // wake-ups / cron jobs that die with the process (Reload only)
 };
 
 struct SessionState
@@ -55,11 +56,18 @@ struct SessionState
     bool waitingForUser = false;
     bool backgroundWork = false;
     int queuedPrompts = 0;
+    int scheduledJobs = 0;
 };
 
 // First reason the session cannot switch now; Remote and SourceNotClaudeCode
 // come first because no amount of waiting changes them.
 Block blockReason(const SessionState &state);
+
+// Reload agent: what stopping the agent now would cut short, None when it is
+// idle. Only Switching forbids a reload; the rest needs the user's word. Any
+// agent, SSH sessions included. Queued prompts and an open question form
+// survive a reload, so they do not count.
+Block reloadBlock(const SessionState &state);
 
 // Menu line for a block (translated in the "AcpSwitchAgent" context).
 QString blockText(Block block, int backgroundCount = 0);
@@ -75,6 +83,11 @@ bool hasConversation(const QVector<AcpMessage> &messages);
 // Newest prompt / reply / thought the agent itself saw: host notices and the
 // goal judge's mirrored turns never reach Claude Code's file. -1 when none.
 qint64 newestConversationMs(const QVector<AcpMessage> &messages);
+
+// The newest prompt the agent was sent. After a turn cut short by its process
+// dying, the reply on screen never reached Claude Code's file: compare with
+// this instead. -1 when none.
+qint64 newestPromptMs(const QVector<AcpMessage> &messages);
 
 // The file's newest record is no older than the conversation (2 s of slack
 // for the host stamping a message before the CLI writes it). A missing file

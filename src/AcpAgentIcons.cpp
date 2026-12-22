@@ -134,3 +134,8 @@ QIcon acpAgentIcon(const AcpAgentDefinition &def, const QPalette &palette)
     }
     return acpAgentBrandIcon(acpAgentBrandKey(def), palette);
 }
+
+QIcon acpReloadIcon(const QPalette &palette)
+{
+    return cachedIcon(QStringLiteral(":/icons/refresh-cw.svg"), palette.color(QPalette::ButtonText));
+}

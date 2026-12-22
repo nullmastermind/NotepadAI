@@ -79,6 +79,7 @@ private slots:
 
     void definition_roundTripsJson();
     void definition_modelAndEffort();
+    void setAgent_changesOnlyThatParticipantOfTheRun();
     void modelCatalog_fromSession();
     void validate_acceptsSampleTeam();
     void validate_rejectsBadMembers_data();
@@ -1225,6 +1226,20 @@ void TestAcpTeam::wire_agyCallMcpTool()
         QStringLiteral("call_mcp_tool"), QString(),
         {{QStringLiteral("ServerName"), QStringLiteral("team")}, {QStringLiteral("ToolName"), QStringLiteral("ask")}}));
     QVERIFY(!AcpTeamWire::isSendMessageCall(QStringLiteral("other_tool"), QString(), noServer));
+}
+
+void TestAcpTeam::setAgent_changesOnlyThatParticipantOfTheRun()
+{
+    const AcpTeam::Definition team = sampleTeam();
+    AcpTeamRouter router(team);
+    const QString member = team.members.at(0).name;
+    QVERIFY(router.setAgent(member, QStringLiteral("other")));
+    QCOMPARE(AcpTeam::agentIdOf(router.team(), member), QStringLiteral("other"));
+    QCOMPARE(router.team().members.at(1).agentId, team.members.at(1).agentId);
+    QCOMPARE(router.team().orchestratorAgentId, team.orchestratorAgentId);
+    QVERIFY(router.setAgent(QStringLiteral("orchestrator"), QStringLiteral("lead")));
+    QCOMPARE(router.team().orchestratorAgentId, QStringLiteral("lead"));
+    QVERIFY(!router.setAgent(QStringLiteral("nobody"), QStringLiteral("x")));
 }
 
 QTEST_MAIN(TestAcpTeam)

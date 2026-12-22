@@ -48,6 +48,7 @@ class QCloseEvent;
 class QHBoxLayout;
 class QIcon;
 class QLabel;
+class QMenu;
 class QStackedWidget;
 class QTabBar;
 class QWidget;
@@ -149,6 +150,8 @@ public:
     AcpConnection *connectionFor(const QString &sessionId) const;
     // Whether a session's agent process has exited (Retry restarts it).
     bool hasAgentExited(const QString &sessionId) const;
+    // A Switch agent or a reload of the session is on its way.
+    bool isReplacingAgent(const QString &sessionId) const;
     AcpSessionModel *modelFor(const QString &sessionId) const;
 
     // Attach an externally-created GoalAgent and wire its signals for UI
@@ -176,10 +179,15 @@ public:
     // Switch agent (AcpAgentManager::switchAgent): the session keeps its slot,
     // model and transcript and continues on `connection`.
     void rebindConnection(const QString &sessionId, AcpConnection *connection, QString agentName);
-    // Lock the session while it moves to `targetName` (empty = done).
-    void setSessionSwitching(const QString &sessionId, const QString &targetName);
+    // Lock the session while it moves to `targetName`, or while that agent is
+    // `reloading` (empty = done).
+    void setSessionSwitching(const QString &sessionId, const QString &targetName, bool reloading = false);
     // What blocks a switch right now (Remote / SourceNotClaudeCode included).
     AcpSwitchAgent::SessionState switchState(const QString &sessionId) const;
+    // Reload agent (AcpAgentManager::reloadSession) as the user asks for it:
+    // work it would cut short is asked about first, in one box for all of
+    // `sessionIds` (any project's). A reload that cannot start says so in its chat.
+    void requestReload(const QStringList &sessionIds);
 
     // Restored sessions: this dock's sessions in order, and its SSH profile.
     QVector<AcpOpenSessions::Session> openSessions() const;
@@ -226,6 +234,7 @@ private slots:
     void onRetryFromView();
     void onRestartFromView();
     void onRestartAfterFailure();
+    void onReloadFromView();
     void onProcessingChanged(bool processing);
     // Background tasks / Monitor watches started or ended, or a session started
     // or stopped waiting on the user: repaint the marks.
@@ -255,9 +264,13 @@ private:
         qint64 busySinceMs = 0;
         bool agentExited = false;
         bool nativeAutoCompact = false;
-        QString switchingTo; // Switch agent in progress: the target's name
+        QString switchingTo; // Switch agent / reload in progress: the target's name
+        bool reloading = false; // switchingTo is a reload
+        int exitCode = 0;       // of agentExited
     };
 
+    // "Continue this session with" entries for a session (or why there are none).
+    void addSwitchActions(QMenu *menu, const Slot &slot);
     void buildUi();
     void refreshTitle();
     void refreshProjectTooltip();

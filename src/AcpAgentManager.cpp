@@ -65,6 +65,7 @@ AcpAgentManager::AcpAgentManager(ApplicationSettings *settings, QObject *parent)
     , m_settings(settings)
 {
     m_registry = new AcpAgentRegistry(settings, this);
+    connect(m_registry, &AcpAgentRegistry::changed, this, &AcpAgentManager::refreshDormantAgents);
 
     m_historyStore = new AcpHistoryStore(nullptr);
     // Long sessions persist as base + journal; the store folds a grown
@@ -440,6 +441,10 @@ QString AcpAgentManager::restartSession(const QString &oldSessionId)
     remote::ExecutionContext *execCtx = nullptr;
     if (old.connection) {
         agent = old.connection->definition();
+        // Pick up a settings change made since the first spawn.
+        const AcpAgentDefinition latest = m_registry->agent(agent.id);
+        if (!latest.id.isEmpty())
+            agent = latest;
         workingDir = old.connection->workingDirectory();
         execCtx = old.connection->executionContext();
     }
@@ -516,11 +521,7 @@ QString AcpAgentManager::restartSession(const QString &oldSessionId)
         if (isRemote) {
             newConn->setRemoteSpawn(execCtx, m_remoteChannelBuilder);
         }
-        // Pick up a settings change made since the first spawn.
-        const AcpAgentDefinition latest = m_registry->agent(agent.id);
-        configureMcpServers(newConn,
-                            latest.id.isEmpty() ? agent.interactiveQuestions : latest.interactiveQuestions,
-                            isRemote, newModel);
+        configureMcpServers(newConn, agent.interactiveQuestions, isRemote, newModel);
         newConn->spawn(agent, workingDir);
     }
     emit sessionReplaced(oldSessionId, newSessionId);
@@ -783,13 +784,37 @@ AiAgentDock *AcpAgentManager::newDock(const QString &sessionId, const QString &a
     return dock;
 }
 
-// ---------- Switch agent ---------------------------------------------------
+// ---------- Switch agent, reload agent --------------------------------------
 
 namespace {
 
 constexpr int kSwitchTimeoutMs = 120 * 1000;
 constexpr char kMarkerAgentSwitched[] = "agent-switched";
 constexpr char kMarkerAgentSwitchFailed[] = "agent-switch-failed";
+constexpr char kMarkerAgentReloaded[] = "agent-reloaded";
+constexpr char kMarkerAgentReloadFailed[] = "agent-reload-failed";
+
+// The Claude Code config dirs a session moves between: its running agent's
+// and the one `target` starts with now.
+std::pair<QString, QString> claudeConfigDirs(const AcpConnection &source, const AcpAgentDefinition &target)
+{
+    const QString home = QDir::homePath();
+    return {ClaudeSessionFiles::configDir(source.definition().env, source.startEnvironment(), home),
+            ClaudeSessionFiles::configDir(target.env, AcpConnection::baseEnvironment(), home)};
+}
+
+// `target` would look for this local Claude Code conversation in another
+// config dir: its file must be copied there first.
+bool conversationMoves(const AcpConnection &source, const AcpAgentDefinition &target, const AcpSessionModel &model)
+{
+    const remote::ExecutionContext *context = source.executionContext();
+    if ((context && context->isRemote()) || !AcpSwitchAgent::isClaudeCodeAgent(source.definition())
+        || !AcpSwitchAgent::isClaudeCodeAgent(target) || !AcpSwitchAgent::hasConversation(model.messages())) {
+        return false;
+    }
+    const auto [from, to] = claudeConfigDirs(source, target);
+    return !ClaudeSessionFiles::sameDir(from, to);
+}
 
 struct SwitchPrep
 {
@@ -845,32 +870,50 @@ void AcpAgentManager::switchAgent(const QString &sessionId, const QString &targe
     if (AcpSwitchAgent::blockReason(dock->switchState(sessionId)) != AcpSwitchAgent::Block::None)
         return;
 
-    const QString cwd = source->workingDirectory().isEmpty() ? dock->workingDirectory()
-                                                            : source->workingDirectory();
-    const QString acpId = !model->acpSessionId().isEmpty() ? model->acpSessionId() : source->sessionId();
-    // Nothing the agent saw yet (no prompt, or no agent session): just start
-    // the target fresh. Otherwise its saved conversation must move with it.
-    const bool resume = AcpSwitchAgent::hasConversation(model->messages()) && !acpId.isEmpty();
-
     SwitchOp op;
     op.source = source;
     op.targetAgent = target;
     op.sourceName = sourceAgent.name;
     m_switching.insert(sessionId, op);
     dock->setSessionSwitching(sessionId, target.name);
-    qCInfo(lcAcpManager) << "switchAgent:" << sessionId << sourceAgent.id << "->" << target.id
-                         << "resume" << resume;
+    qCInfo(lcAcpManager) << "switchAgent:" << sessionId << sourceAgent.id << "->" << target.id;
+    launchSwitchTarget(sessionId);
+}
 
+void AcpAgentManager::launchSwitchTarget(const QString &sessionId)
+{
+    const auto opIt = m_switching.constFind(sessionId);
+    const auto it = m_sessions.constFind(sessionId);
+    if (opIt == m_switching.constEnd() || it == m_sessions.constEnd() || !it->dock || !it->connection || !it->model)
+        return;
+    const AcpConnection *source = it->connection;
+    const AcpSessionModel *model = it->model;
+    const AcpAgentDefinition sourceAgent = source->definition();
+    const AcpAgentDefinition target = opIt->targetAgent;
+    const QString cwd = source->workingDirectory().isEmpty() ? it->dock->workingDirectory()
+                                                            : source->workingDirectory();
+    const QString acpId = !model->acpSessionId().isEmpty() ? model->acpSessionId() : source->sessionId();
+    // Nothing the agent saw yet (no prompt, or no agent session): just start
+    // the target fresh. Otherwise its saved conversation must move with it.
+    const bool resume = AcpSwitchAgent::hasConversation(model->messages()) && !acpId.isEmpty();
     if (!resume) {
         startSwitchTarget(sessionId, false, QString(), cwd);
         return;
     }
+    const remote::ExecutionContext *context = source->executionContext();
+    const bool isRemote = context && context->isRemote();
+    // Only Claude Code keeps its conversations where its settings can move
+    // them, in files NotepadAI knows how to check.
+    if (isRemote || !AcpSwitchAgent::isClaudeCodeAgent(sourceAgent) || !AcpSwitchAgent::isClaudeCodeAgent(target)) {
+        startSwitchTarget(sessionId, true, acpId, cwd);
+        return;
+    }
 
-    const QProcessEnvironment processEnv = QProcessEnvironment::systemEnvironment();
-    const QString home = QDir::homePath();
-    const QString sourceConfig = ClaudeSessionFiles::configDir(sourceAgent.env, processEnv, home);
-    const QString targetConfig = ClaudeSessionFiles::configDir(target.env, processEnv, home);
-    const qint64 newest = AcpSwitchAgent::newestConversationMs(model->messages());
+    const auto [sourceConfig, targetConfig] = claudeConfigDirs(*source, target);
+    // A reply cut short by the agent's death is on screen but never reached
+    // its file: only the prompts can be compared then.
+    const qint64 newest = source->exitCutTurn() ? AcpSwitchAgent::newestPromptMs(model->messages())
+                                                : AcpSwitchAgent::newestConversationMs(model->messages());
     m_switchPool.start([this, sessionId, sourceConfig, targetConfig, cwd, acpId, newest]() {
         const SwitchPrep prep = prepareSwitch(sourceConfig, targetConfig, cwd, acpId, newest);
         QMetaObject::invokeMethod(this, [this, sessionId, prep, acpId, cwd]() {
@@ -885,6 +928,119 @@ void AcpAgentManager::switchAgent(const QString &sessionId, const QString &targe
     });
 }
 
+AcpSwitchAgent::Block AcpAgentManager::reloadBlock(const QString &sessionId) const
+{
+    const auto it = m_sessions.constFind(sessionId);
+    if (it == m_sessions.cend() || !it->dock)
+        return AcpSwitchAgent::Block::None;
+    return AcpSwitchAgent::reloadBlock(it->dock->switchState(sessionId));
+}
+
+QStringList AcpAgentManager::sessionsOfAgent(const QString &agentId) const
+{
+    QStringList ids;
+    for (const QPointer<AiAgentDock> &dock : m_dockOrder) {
+        if (!dock)
+            continue;
+        for (int i = 0; i < dock->slotCount(); ++i) {
+            const QString id = dock->sessionIdAt(i);
+            const AcpConnection *conn = connectionFor(id);
+            if (conn && conn->definition().id == agentId)
+                ids.append(id);
+        }
+    }
+    return ids;
+}
+
+QString AcpAgentManager::sessionLabel(const QString &sessionId) const
+{
+    const auto it = m_sessions.constFind(sessionId);
+    if (it == m_sessions.cend())
+        return {};
+    if (it->model) {
+        if (const QString name = it->model->displayName().simplified(); !name.isEmpty())
+            return name;
+    }
+    if (!it->dock)
+        return {};
+    int number = 0;
+    while (number < it->dock->slotCount() && it->dock->sessionIdAt(number) != sessionId)
+        ++number;
+    return QStringLiteral("%1 %2").arg(QFileInfo(it->dock->workingDirectory()).fileName()).arg(number + 1);
+}
+
+QString AcpAgentManager::reloadSession(const QString &sessionId, bool stopRunning)
+{
+    using Block = AcpSwitchAgent::Block;
+    const auto it = m_sessions.constFind(sessionId);
+    if (it == m_sessions.cend() || !it->dock || !it->connection || !it->model || it->headless)
+        return tr("There is no such session.");
+    if (m_switching.contains(sessionId))
+        return AcpSwitchAgent::blockText(Block::Switching);
+    AcpConnection *source = it->connection;
+    AcpSessionModel *model = it->model;
+    AiAgentDock *dock = it->dock;
+    const AcpAgentDefinition sourceAgent = source->definition();
+    const AcpAgentDefinition target = m_registry->agent(sourceAgent.id);
+    if (target.id.isEmpty())
+        return tr("The agent \"%1\" no longer exists in the settings.").arg(sourceAgent.name);
+    // Its models may be what changed.
+    m_modelCatalogs.remove(target.id);
+
+    // Not started yet: nothing to stop. When its conversation must move first,
+    // it goes the long way below and starts now.
+    if (source->isDormant() && !conversationMoves(*source, target, *model)) {
+        const QString cwd = source->workingDirectory().isEmpty() ? dock->workingDirectory()
+                                                                : source->workingDirectory();
+        AcpConnection *conn = newConnection(target, source->executionContext(), model);
+        prepareRestored(conn, target, /*agentMissing=*/false, *model, cwd);
+        adoptConnection(sessionId, conn, target.name);
+        model->appendSystemMessage(tr("%1 will start with its current settings on your next message").arg(target.name),
+                                   QLatin1String(kMarkerAgentReloaded));
+        return {};
+    }
+
+    const Block block = AcpSwitchAgent::reloadBlock(dock->switchState(sessionId));
+    if (block != Block::None && !stopRunning)
+        return AcpSwitchAgent::blockText(block, source->backgroundTaskCount());
+    // An idle session finds this out from the new agent; stopping a turn first
+    // could not be undone.
+    if (block != Block::None && source->isSessionReady() && !source->capabilities().sessionResume
+        && target.command == sourceAgent.command && target.args == sourceAgent.args
+        && AcpSwitchAgent::hasConversation(model->messages())) {
+        return tr("%1 cannot resume sessions, so a reload would lose the conversation.").arg(target.name);
+    }
+
+    SwitchOp op;
+    op.reload = true;
+    op.stopping = block != Block::None;
+    op.source = source;
+    op.targetAgent = target;
+    op.sourceName = sourceAgent.name;
+    m_switching.insert(sessionId, op);
+    dock->setSessionSwitching(sessionId, target.name, /*reloading=*/true);
+    qCInfo(lcAcpManager) << "reloadSession:" << sessionId << target.id << "stop first" << op.stopping;
+    if (!op.stopping) {
+        launchSwitchTarget(sessionId);
+        return {};
+    }
+    // Two agents writing one conversation mid-turn would corrupt it: the old
+    // one ends first.
+    dock->stopGoalForSession(sessionId);
+    connect(source, &AcpConnection::agentExited, this, [this, sessionId]() {
+        // Past the exit's own handlers (turn end, banner, team router).
+        QTimer::singleShot(0, this, [this, sessionId]() {
+            const auto stopped = m_switching.find(sessionId);
+            if (stopped == m_switching.end() || !stopped->stopping)
+                return;
+            stopped->stopping = false;
+            launchSwitchTarget(sessionId);
+        });
+    });
+    source->stopAgent();
+    return {};
+}
+
 void AcpAgentManager::startSwitchTarget(const QString &sessionId, bool resume, const QString &acpSessionId,
                                         const QString &cwd)
 {
@@ -894,7 +1050,9 @@ void AcpAgentManager::startSwitchTarget(const QString &sessionId, bool resume, c
     const AcpAgentDefinition target = opIt->targetAgent;
     const auto sit = m_sessions.constFind(sessionId);
     const AcpSessionModel *model = sit != m_sessions.constEnd() ? sit->model : nullptr;
-    AcpConnection *conn = newConnection(target, nullptr, model); // local only (blockReason)
+    remote::ExecutionContext *context =
+        sit != m_sessions.constEnd() && sit->connection ? sit->connection->executionContext() : nullptr;
+    AcpConnection *conn = newConnection(target, context, model);
     if (resume)
         conn->setResumeSessionId(acpSessionId);
     // Wired to the model only on commit, but the name must ride on the resume.
@@ -938,23 +1096,53 @@ void AcpAgentManager::commitSwitch(const QString &sessionId, AcpConnection *targ
         target->deleteLater();
         return;
     }
+    const QString oldVersion = it->connection ? it->connection->agentInfo().version : QString();
+    const QString newVersion = target->agentInfo().version;
+    QPointer<AcpSessionModel> model(it->model);
+    adoptConnection(sessionId, target, op.targetAgent.name);
+    if (!model)
+        return;
+    if (!op.reload) {
+        model->appendSystemMessage(tr("Switched from %1 to %2").arg(op.sourceName, op.targetAgent.name),
+                                   QLatin1String(kMarkerAgentSwitched));
+    } else if (!oldVersion.isEmpty() && !newVersion.isEmpty() && oldVersion != newVersion) {
+        model->appendSystemMessage(tr("Reloaded %1 (%2 → %3)").arg(op.targetAgent.name, oldVersion, newVersion),
+                                   QLatin1String(kMarkerAgentReloaded));
+    } else {
+        model->appendSystemMessage(newVersion.isEmpty() ? tr("Reloaded %1").arg(op.targetAgent.name)
+                                                        : tr("Reloaded %1 (%2)").arg(op.targetAgent.name, newVersion),
+                                   QLatin1String(kMarkerAgentReloaded));
+    }
+    qCInfo(lcAcpManager) << (op.reload ? "reloadSession" : "switchAgent") << "committed" << sessionId
+                         << op.targetAgent.id << oldVersion << "->" << newVersion;
+}
+
+void AcpAgentManager::adoptConnection(const QString &sessionId, AcpConnection *conn, const QString &agentName)
+{
+    auto it = m_sessions.find(sessionId);
+    if (it == m_sessions.end() || !it->dock || !it->model) {
+        conn->deleteLater();
+        return;
+    }
     AcpConnection *old = it->connection;
-    wireConnectionToModel(target, it->model);
-    it->connection = target;
-    it->dock->rebindConnection(sessionId, target, op.targetAgent.name);
+    wireConnectionToModel(conn, it->model);
+    it->connection = conn;
+    it->dock->rebindConnection(sessionId, conn, agentName);
     // The model learns the new agent's catalogs (and session id); the view
     // re-applies the session's model / mode / effort on them.
-    target->reemitInitialized();
-    it->model->appendSystemMessage(tr("Switched from %1 to %2").arg(op.sourceName, op.targetAgent.name),
-                                   QLatin1String(kMarkerAgentSwitched));
+    if (conn->isSessionReady())
+        conn->reemitInitialized();
     if (old) {
+        // Already in the transcript, never sent: the old agent had no session yet.
+        const QList<AcpConnection::PendingPrompt> pending = old->takePendingPrompts();
         old->disconnect();
         old->cancelPrompt();
         old->deleteLater();
+        for (const AcpConnection::PendingPrompt &p : pending)
+            conn->sendPrompt(p.text, p.images);
     }
     emit sessionConnectionReplaced(sessionId);
     schedulePersistOpenSessions();
-    qCInfo(lcAcpManager) << "switchAgent: committed" << sessionId << "->" << op.targetAgent.id;
 }
 
 void AcpAgentManager::failSwitch(const QString &sessionId, const QString &reason, const AcpConnection *target)
@@ -976,10 +1164,16 @@ void AcpAgentManager::failSwitch(const QString &sessionId, const QString &reason
     if (it->dock)
         it->dock->setSessionSwitching(sessionId, QString());
     if (it->model) {
-        it->model->appendSystemMessage(tr("Could not switch to %1: %2").arg(op.targetAgent.name, reason),
-                                       QLatin1String(kMarkerAgentSwitchFailed));
+        if (op.reload) {
+            it->model->appendSystemMessage(tr("Could not reload %1: %2").arg(op.targetAgent.name, reason),
+                                           QLatin1String(kMarkerAgentReloadFailed));
+        } else {
+            it->model->appendSystemMessage(tr("Could not switch to %1: %2").arg(op.targetAgent.name, reason),
+                                           QLatin1String(kMarkerAgentSwitchFailed));
+        }
     }
-    qCInfo(lcAcpManager) << "switchAgent: failed" << sessionId << reason;
+    qCInfo(lcAcpManager) << (op.reload ? "reloadSession" : "switchAgent") << "failed" << sessionId << reason;
+    emit agentReplaceFailed(sessionId);
 }
 
 void AcpAgentManager::abortSwitch(const QString &sessionId)
@@ -995,6 +1189,41 @@ void AcpAgentManager::abortSwitch(const QString &sessionId)
 }
 
 // ---------- Restored sessions ----------------------------------------------
+
+void AcpAgentManager::prepareRestored(AcpConnection *conn, const AcpAgentDefinition &agent, bool agentMissing,
+                                      const AcpSessionModel &model, const QString &cwd)
+{
+    // Its agent starts on the first prompt. A conversation resumes the agent's
+    // own session; one that cannot must say so rather than start a new session
+    // under the old transcript. A draft (host notices at most) has nothing to
+    // resume.
+    if (agentMissing)
+        conn->setCannotResume(tr("the agent \"%1\" no longer exists").arg(agent.name));
+    else if (AcpSwitchAgent::hasConversation(model.messages()) && model.acpSessionId().isEmpty())
+        conn->setCannotResume(tr("this conversation was saved without its agent session"));
+    else if (AcpSwitchAgent::hasConversation(model.messages()))
+        conn->setResumeSessionId(model.acpSessionId());
+    conn->prepareDormant(agent, cwd);
+}
+
+void AcpAgentManager::refreshDormantAgents()
+{
+    for (const Session &session : std::as_const(m_sessions)) {
+        if (!session.connection || !session.connection->isDormant())
+            continue;
+        const AcpAgentDefinition latest = m_registry->agent(session.connection->definition().id);
+        // A conversation in another config dir stays reachable under the old
+        // settings; Reload copies it.
+        if (latest.id.isEmpty()
+            || (session.model && conversationMoves(*session.connection, latest, *session.model)))
+            continue;
+        const remote::ExecutionContext *context = session.connection->executionContext();
+        session.connection->setMcpServers({});
+        configureMcpServers(session.connection, latest.interactiveQuestions, context && context->isRemote(),
+                            session.model);
+        session.connection->prepareDormant(latest, session.connection->workingDirectory());
+    }
+}
 
 void AcpAgentManager::schedulePersistOpenSessions()
 {
@@ -1079,17 +1308,7 @@ QList<AiAgentDock *> AcpAgentManager::restoreOpenSessions(const ContextResolver 
             model->setHistoryStore(m_historyStore);
             AcpConnection *conn = newConnection(agent, isRemote ? context : nullptr, model);
             wireConnectionToModel(conn, model);
-            // Its agent starts on the first prompt. A conversation resumes the
-            // agent's own session; one that cannot must say so rather than
-            // start a new session under the old transcript.
-            // A draft (host notices at most) has nothing to resume.
-            if (agentMissing)
-                conn->setCannotResume(tr("the agent \"%1\" no longer exists").arg(agent.name));
-            else if (AcpSwitchAgent::hasConversation(model->messages()) && model->acpSessionId().isEmpty())
-                conn->setCannotResume(tr("this conversation was saved without its agent session"));
-            else if (AcpSwitchAgent::hasConversation(model->messages()))
-                conn->setResumeSessionId(model->acpSessionId());
-            conn->prepareDormant(agent, group.cwd);
+            prepareRestored(conn, agent, agentMissing, *model, group.cwd);
 
             Session session;
             session.connection = conn;

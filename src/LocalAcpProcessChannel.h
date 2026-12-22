@@ -56,6 +56,7 @@ public:
     void write(const QByteArray &bytes) override;
     void kill() override;
     void shutdown() override;
+    void closeInput() override;
     bool isRunning() const override;
 
     // How long a process whose stdin closed may take to exit before it is

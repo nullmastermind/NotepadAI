@@ -72,6 +72,10 @@ QString rpcIdKey(const QJsonValue &id)
 constexpr int kJsonRpcInvalidParams = -32602;
 constexpr int kJsonRpcMethodNotFound = -32601;
 constexpr int kPromptIdleEndDelayMs = 250;
+// stopAgent: how long the agent may take to exit after EOF, and then how long
+// its kill may take to be reported.
+constexpr int kStopGraceMs = 3000;
+constexpr int kStopKillReportMs = 1000;
 constexpr int kSessionBusyRetryInitialMs = 200;
 constexpr int kSessionBusyRetryMaxDelayMs = 2000;
 constexpr int kSessionBusyRetryGiveUpMs = 10000;
@@ -263,12 +267,7 @@ AcpConnection::~AcpConnection()
         // session's subagents and background commands), then EOF, so it saves
         // its conversation before exiting. Written raw: nothing reads a reply,
         // and nothing may be logged or emitted from a dying connection.
-        if (m_capabilities.sessionClose && !m_sessionId.isEmpty() && m_channel->isRunning()) {
-            const QJsonObject close = makeRpcEnvelope(
-                QJsonValue(m_nextRequestId++), QString::fromLatin1(AcpProtocol::kMethodSessionClose),
-                QJsonObject{{QStringLiteral("sessionId"), m_sessionId}});
-            m_channel->write(QJsonDocument(close).toJson(QJsonDocument::Compact) + '\n');
-        }
+        writeSessionClose();
         m_channel->shutdown();
     }
 }
@@ -282,6 +281,72 @@ void AcpConnection::setRemoteSpawn(remote::ExecutionContext *ctx, RemoteChannelB
 void AcpConnection::setAutoApprovePolicyProvider(std::function<QString()> provider)
 {
     m_autoApproveProvider = std::move(provider);
+}
+
+namespace {
+AcpConnection::EnvironmentProvider &environmentProvider()
+{
+    static AcpConnection::EnvironmentProvider provider;
+    return provider;
+}
+} // namespace
+
+void AcpConnection::setBaseEnvironmentProvider(EnvironmentProvider provider)
+{
+    environmentProvider() = std::move(provider);
+}
+
+QProcessEnvironment AcpConnection::baseEnvironment()
+{
+    const EnvironmentProvider &provider = environmentProvider();
+    return provider ? provider() : QProcessEnvironment::systemEnvironment();
+}
+
+QList<AcpConnection::PendingPrompt> AcpConnection::takePendingPrompts()
+{
+    return std::exchange(m_pendingPrompts, {});
+}
+
+void AcpConnection::stopAgent()
+{
+    if (m_stopping)
+        return;
+    m_stopping = true;
+    appendDebugLog(QStringLiteral("process: stopping the agent"));
+    // A transport that reports no exit of its own (kill() on an SSH channel, a
+    // process that never came up): report it here, once.
+    const auto reportExit = [this]() {
+        if (!m_processFinished)
+            handleProcessFinished(-1, QProcess::CrashExit);
+    };
+    if (!m_channel || !m_channel->isRunning()) {
+        m_processFinished = false; // it may have ended before: report again
+        QTimer::singleShot(0, this, reportExit);
+        return;
+    }
+    cancelPrompt();
+    writeSessionClose();
+    m_channel->closeInput();
+    if (!m_channel->isRunning()) {
+        QTimer::singleShot(0, this, reportExit);
+        return;
+    }
+    QTimer::singleShot(kStopGraceMs, this, [this, reportExit]() {
+        if (m_processFinished)
+            return;
+        m_channel->kill();
+        QTimer::singleShot(kStopKillReportMs, this, reportExit);
+    });
+}
+
+void AcpConnection::writeSessionClose()
+{
+    if (!m_capabilities.sessionClose || m_sessionId.isEmpty() || !m_channel || !m_channel->isRunning())
+        return;
+    const QJsonObject close = makeRpcEnvelope(
+        QJsonValue(m_nextRequestId++), QString::fromLatin1(AcpProtocol::kMethodSessionClose),
+        QJsonObject{{QStringLiteral("sessionId"), m_sessionId}});
+    m_channel->write(QJsonDocument(close).toJson(QJsonDocument::Compact) + '\n');
 }
 
 void AcpConnection::setMcpServers(const QJsonArray &servers)
@@ -328,14 +393,19 @@ void AcpConnection::spawn(const AcpAgentDefinition &agent, const QString &workin
 
 void AcpConnection::spawnLocal(const AcpAgentDefinition &agent, const QString &workingDirectory)
 {
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    QProcessEnvironment env = baseEnvironment();
+    m_startEnv = env;
     for (auto it = agent.env.constBegin(); it != agent.env.constEnd(); ++it) {
         env.insert(it.key(), it.value());
     }
 
 #ifdef Q_OS_WIN
     const bool isPosix = false;
-    QString resolved = QStandardPaths::findExecutable(agent.command);
+    // In the PATH the agent will get first: it may be newer than this process's.
+    QString resolved = QStandardPaths::findExecutable(
+        agent.command, env.value(QStringLiteral("PATH")).split(QDir::listSeparator(), Qt::SkipEmptyParts));
+    if (resolved.isEmpty())
+        resolved = QStandardPaths::findExecutable(agent.command);
     if (resolved.isEmpty()) {
         resolved = agent.command;
     }
@@ -1965,6 +2035,7 @@ void AcpConnection::handleProcessFinished(int exitCode, QProcess::ExitStatus sta
         emit scheduledJobsChanged();
     rearmScheduledJobExpiry();
     m_processFinished = true;
+    m_exitCutTurn = m_promptInFlight;
     // If the process died mid-turn, close the turn so the UI re-enables Send.
     endPrompt();
     // Surface the exit so the dock can switch into the "Agent exited" state.
@@ -2153,7 +2224,12 @@ void AcpConnection::notifyExternalWorkChanged()
 
 bool AcpConnection::agentWorkPending() const
 {
-    if (hasPendingBackgroundWork())
+    return ownWorkPending() || hasPendingBackgroundWork();
+}
+
+bool AcpConnection::ownWorkPending() const
+{
+    if (hasOwnBackgroundWork())
         return true;
     const auto &jobs = m_scheduledJobs.jobs();
     return std::any_of(jobs.cbegin(), jobs.cend(), [](const AcpProtocol::AcpScheduledJob &job) {

@@ -68,6 +68,11 @@ public:
     // nothing more for that process. Default: kill().
     virtual void shutdown() { kill(); }
 
+    // Ask the process to exit by closing its stdin, still reporting its
+    // finished(). For a transport that cannot half-close: kill(), which may
+    // report nothing (check isRunning()).
+    virtual void closeInput() { kill(); }
+
     // True between a successful start and finished()/kill(). Mirrors
     // (QProcess::state() != QProcess::NotRunning) for the local adapter.
     virtual bool isRunning() const = 0;

@@ -19,6 +19,7 @@ qt_add_executable(NotepadAI
 	AcpProtocol.h
 	AcpSessionModel.h
 	AcpSwitchAgent.h
+	UserEnvironment.h
 	ClaudeSessionFiles.h
 	AcpDiffStat.h
 	AcpTranscriptTruncation.h
@@ -160,6 +161,7 @@ qt_add_executable(NotepadAI
 	AcpProtocol.cpp
 	AcpSessionModel.cpp
 	AcpSwitchAgent.cpp
+	UserEnvironment.cpp
 	ClaudeSessionFiles.cpp
 	AcpDiffStat.cpp
 	AcpTranscriptTruncation.cpp

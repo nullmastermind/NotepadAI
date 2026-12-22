@@ -65,6 +65,14 @@ AiDockTitleBar::AiDockTitleBar(QDockWidget *dock)
         emit agentMenuRequested(m_agentButton->mapToGlobal(QPoint(0, m_agentButton->height())));
     });
 
+    m_reloadButton = makeChromeButton(this);
+    m_reloadButton->setObjectName(QLatin1String(kReloadButtonName));
+    m_reloadButton->setToolTip(tr("Reload the agent: restarts it with its current settings, sign-in and "
+                                  "version. The conversation is kept."));
+    m_reloadButton->setAccessibleName(tr("Reload Agent"));
+    m_reloadButton->hide();
+    connect(m_reloadButton, &QToolButton::clicked, this, &AiDockTitleBar::reloadRequested);
+
     m_floatButton = makeChromeButton(this);
     m_floatButton->setToolTip(tr("Float"));
     m_floatButton->setAccessibleName(tr("Float"));
@@ -83,6 +91,7 @@ AiDockTitleBar::AiDockTitleBar(QDockWidget *dock)
 
     layout->addWidget(m_title, 1);
     layout->addWidget(m_agentButton);
+    layout->addWidget(m_reloadButton);
     layout->addWidget(m_floatButton);
     layout->addWidget(m_closeButton);
 
@@ -97,8 +106,9 @@ AiDockTitleBar::AiDockTitleBar(QDockWidget *dock)
 void AiDockTitleBar::setAgentButton(const AgentButton &agent)
 {
     if (agent.name == m_agent.name && agent.tooltip == m_agent.tooltip
-        && agent.switchingTo == m_agent.switchingTo
-        && agent.icon.cacheKey() == m_agent.icon.cacheKey()) {
+        && agent.switchingTo == m_agent.switchingTo && agent.reloading == m_agent.reloading
+        && agent.icon.cacheKey() == m_agent.icon.cacheKey()
+        && agent.reloadIcon.cacheKey() == m_agent.reloadIcon.cacheKey()) {
         return;
     }
     m_agent = agent;
@@ -149,11 +159,13 @@ void AiDockTitleBar::restyleAgentButton()
 {
     if (m_agent.name.isEmpty()) {
         m_agentButton->hide();
+        m_reloadButton->hide();
         return;
     }
     const QString label = m_agent.switchingTo.isEmpty()
         ? m_agent.name
-        : QStringLiteral("→ ") + m_agent.switchingTo + QStringLiteral("…");
+        : (m_agent.reloading ? QStringLiteral("↻ ") : QStringLiteral("→ ")) + m_agent.switchingTo
+            + QStringLiteral("…");
     const QString elided = m_agentButton->fontMetrics().elidedText(label, Qt::ElideRight, kMaxNameWidthDip);
     m_agentButton->setText(elided + QStringLiteral(" ▾"));
     m_agentButton->setIcon(m_agent.icon);
@@ -169,6 +181,10 @@ void AiDockTitleBar::restyleAgentButton()
                        "border: 1px solid palette(mid); }")
             .arg(kSpacingPx));
     m_agentButton->show();
+    m_reloadButton->setIcon(m_agent.reloadIcon);
+    m_reloadButton->setIconSize(QSize(iconPx, iconPx));
+    m_reloadButton->setEnabled(m_agent.switchingTo.isEmpty());
+    m_reloadButton->show();
 }
 
 void AiDockTitleBar::refreshDockButtons()

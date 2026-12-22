@@ -63,6 +63,8 @@ private slots:
     void sessionNewest_ignoresSystemNoticesAndJudge();
     void conversation_needsAPromptNotJustNotices();
     void freshness_allowsSmallClockSlackOnly();
+    void reload_onlyWorkItWouldCutShortCounts();
+    void newestPrompt_ignoresRepliesNoticesAndJudge();
 };
 
 void TestAcpSwitchAgent::idleSessionIsNotBlocked()
@@ -100,6 +102,34 @@ void TestAcpSwitchAgent::eachKindOfWorkBlocks()
     default: QFAIL("bad row");
     }
     QCOMPARE(int(AcpSwitchAgent::blockReason(s)), expected);
+}
+
+void TestAcpSwitchAgent::reload_onlyWorkItWouldCutShortCounts()
+{
+    // Any agent, SSH included; an open form and queued prompts survive it.
+    AcpSwitchAgent::SessionState s;
+    s.remote = true;
+    s.waitingForUser = true;
+    s.queuedPrompts = 2;
+    QCOMPARE(AcpSwitchAgent::reloadBlock(s), Block::None);
+    s.scheduledJobs = 1;
+    QCOMPARE(AcpSwitchAgent::reloadBlock(s), Block::ScheduledWork);
+    s.backgroundWork = true;
+    QCOMPARE(AcpSwitchAgent::reloadBlock(s), Block::BackgroundWork);
+    s.turnRunning = true;
+    QCOMPARE(AcpSwitchAgent::reloadBlock(s), Block::TurnRunning);
+    s.goalActive = true;
+    QCOMPARE(AcpSwitchAgent::reloadBlock(s), Block::GoalActive);
+    s.switching = true;
+    QCOMPARE(AcpSwitchAgent::reloadBlock(s), Block::Switching);
+}
+
+void TestAcpSwitchAgent::newestPrompt_ignoresRepliesNoticesAndJudge()
+{
+    QCOMPARE(AcpSwitchAgent::newestPromptMs({}), qint64(-1));
+    QCOMPARE(AcpSwitchAgent::newestPromptMs({message("user", 1000), message("assistant", 9000),
+                                             message("system", 9500), message("user", 9900, true)}),
+             qint64(1000));
 }
 
 void TestAcpSwitchAgent::remoteAndForeignAgentWinOverWork()

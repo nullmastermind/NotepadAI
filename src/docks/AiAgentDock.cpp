@@ -109,6 +109,10 @@ AiAgentDock::AiAgentDock(QString sessionId,
     m_titleBar = new AiDockTitleBar(this);
     setTitleBarWidget(m_titleBar);
     connect(m_titleBar, &AiDockTitleBar::agentMenuRequested, this, &AiAgentDock::onAgentMenuRequested);
+    connect(m_titleBar, &AiDockTitleBar::reloadRequested, this, [this]() {
+        if (const Slot *slot = currentSlot())
+            requestReload({slot->sessionId});
+    });
     addSlot(std::move(sessionId), std::move(agentName), model, connection, true);
 
     connect(this, &QDockWidget::topLevelChanged, this, [this](bool) {
@@ -158,22 +162,32 @@ void AiAgentDock::buildUi()
     m_teamTabs->setElideMode(Qt::ElideRight);
     m_teamTabs->hide();
     connect(m_teamTabs, &QTabBar::currentChanged, this, &AiAgentDock::onTeamTabChosen);
-    // Right-click a member's tab: New Chat (AcpTeamManager::newChat). Not on
-    // the orchestrator, nor on a member with no session (it starts new anyway).
+    // Right-click a participant's tab: Reload, Switch Agent, and for a member
+    // New Chat (AcpTeamManager::newChat). Not on a member with no session (it
+    // starts new anyway).
     m_teamTabs->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_teamTabs, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
         const int tab = m_teamTabs->tabAt(pos);
-        if (tab < 0 || tab >= m_teamTabSlots.size() || tab >= m_teamTabParticipants.size()
-            || m_teamTabParticipants.at(tab) == QLatin1String(AcpTeam::kOrchestrator)) {
+        if (tab < 0 || tab >= m_teamTabSlots.size() || tab >= m_teamTabParticipants.size())
             return;
-        }
+        const bool member = m_teamTabParticipants.at(tab) != QLatin1String(AcpTeam::kOrchestrator);
         // By id, taken before the menu's nested loop can reorder or close sessions.
         const QString id = sessionIdAt(m_teamTabSlots.at(tab));
-        if (id.isEmpty() || !m_agentManager)
+        const Slot *slot = slotById(id);
+        if (!slot || !m_agentManager)
             return;
         auto *menu = new QMenu(this);
         menu->setAttribute(Qt::WA_DeleteOnClose);
         menu->setToolTipsVisible(true);
+        QAction *reload = menu->addAction(acpReloadIcon(palette()), tr("Reload Agent"));
+        reload->setEnabled(slot->switchingTo.isEmpty());
+        connect(reload, &QAction::triggered, this, [this, id]() { requestReload({id}); });
+        addSwitchActions(menu->addMenu(tr("Switch Agent")), *slot);
+        if (!member) {
+            menu->popup(m_teamTabs->mapToGlobal(pos));
+            return;
+        }
+        menu->addSeparator();
         QAction *newChat = menu->addAction(tr("New Chat"));
         newChat->setToolTip(tr("Close this member's conversation and start it over without its earlier "
                                "context (after its current turn)"));
@@ -295,6 +309,9 @@ void AiAgentDock::wireSlotSignals(Slot &slot)
                 Qt::UniqueConnection);
         connect(slot.view, &AcpSessionView::restartAfterFailureRequested,
                 this, &AiAgentDock::onRestartAfterFailure,
+                Qt::UniqueConnection);
+        connect(slot.view, &AcpSessionView::reloadRequested,
+                this, &AiAgentDock::onReloadFromView,
                 Qt::UniqueConnection);
         connect(slot.view, &AcpSessionView::sendWithGoalRequested,
                 this, &AiAgentDock::sendWithGoal,
@@ -448,11 +465,16 @@ void AiAgentDock::onAgentExited(int exitCode, QProcess::ExitStatus status)
     if (!slot)
         return;
     slot->agentExited = true;
-    if (slot->view) {
-        slot->view->setBanner(
-            tr("Agent exited (code %1). Click Restart to start a new session.").arg(exitCode),
-            AcpSessionView::BannerKind::Error);
-    }
+    slot->exitCode = exitCode;
+    // A reload stopped it: the new agent is on its way.
+    if (slot->view && slot->switchingTo.isEmpty())
+        slot->view->showAgentExited(exitCode);
+}
+
+void AiAgentDock::onReloadFromView()
+{
+    if (const Slot *slot = slotForView(qobject_cast<AcpSessionView *>(sender())))
+        requestReload({slot->sessionId});
 }
 
 void AiAgentDock::onRetryFromView()
@@ -656,6 +678,7 @@ void AiAgentDock::rebindConnection(const QString &sessionId, AcpConnection *conn
     slot->agentName = std::move(agentName);
     slot->agentExited = false;
     slot->switchingTo.clear();
+    slot->reloading = false;
     if (slot->view) {
         slot->view->setSwitching({});
         slot->view->rebindConnection(connection);
@@ -666,15 +689,86 @@ void AiAgentDock::rebindConnection(const QString &sessionId, AcpConnection *conn
     emit slotsChanged();
 }
 
-void AiAgentDock::setSessionSwitching(const QString &sessionId, const QString &targetName)
+void AiAgentDock::setSessionSwitching(const QString &sessionId, const QString &targetName, bool reloading)
 {
     Slot *slot = slotById(sessionId);
     if (!slot)
         return;
     slot->switchingTo = targetName;
-    if (slot->view)
-        slot->view->setSwitching(targetName);
+    slot->reloading = reloading && !targetName.isEmpty();
+    if (slot->view) {
+        slot->view->setSwitching(targetName, reloading);
+        // It failed after the old agent had been stopped.
+        if (targetName.isEmpty() && slot->agentExited)
+            slot->view->showAgentExited(slot->exitCode);
+    }
     pushStripSnapshots();
+}
+
+void AiAgentDock::requestReload(const QStringList &sessionIds)
+{
+    using Block = AcpSwitchAgent::Block;
+    if (!m_agentManager)
+        return;
+    const QPointer<AcpAgentManager> agents(m_agentManager);
+    // Never inside the caller's menu or click: a reload may rebuild both.
+    const auto start = [agents](const QStringList &ids, bool stopRunning) {
+        for (const QString &id : ids) {
+            if (!agents)
+                return;
+            const Block block = agents->reloadBlock(id);
+            if (block == Block::Switching || (block != Block::None && !stopRunning))
+                continue;
+            const QString error = agents->reloadSession(id, stopRunning);
+            AiAgentDock *dock = error.isEmpty() ? nullptr : agents->dockOf(id);
+            if (AcpSessionView *view = dock ? dock->viewFor(id) : nullptr)
+                view->showReloadError(error);
+        }
+    };
+    QStringList working;
+    Block firstBlock = Block::None;
+    int backgroundTasks = 0;
+    for (const QString &id : sessionIds) {
+        const Block block = agents->reloadBlock(id);
+        if (block == Block::None || block == Block::Switching)
+            continue;
+        if (working.isEmpty()) {
+            firstBlock = block;
+            if (const AcpConnection *conn = agents->connectionFor(id))
+                backgroundTasks = conn->backgroundTaskCount();
+        }
+        working.append(agents->sessionLabel(id));
+    }
+    if (working.isEmpty()) {
+        QTimer::singleShot(0, agents, [start, sessionIds]() { start(sessionIds, false); });
+        return;
+    }
+
+    // Non-blocking: sessions may move or close while it is open, so what is
+    // reloaded is decided again when it is answered.
+    auto *box = new QMessageBox(QMessageBox::Question, tr("Reload Agent"), QString(), QMessageBox::NoButton, this);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setTextFormat(Qt::PlainText);
+    const bool several = sessionIds.size() > 1;
+    if (several) {
+        box->setText(tr("These sessions are still working: %1.").arg(working.join(QStringLiteral(", "))));
+        box->setInformativeText(tr("Stop their work and reload them too? Every conversation is kept."));
+    } else {
+        box->setText(AcpSwitchAgent::blockText(firstBlock, backgroundTasks) + QLatin1Char('.'));
+        box->setInformativeText(tr("Stop it and reload the agent? The conversation is kept."));
+    }
+    const QAbstractButton *stop =
+        box->addButton(several ? tr("Stop and Reload All") : tr("Stop and Reload"), QMessageBox::DestructiveRole);
+    const QAbstractButton *idleOnly = nullptr;
+    if (several && working.size() < sessionIds.size())
+        idleOnly = box->addButton(tr("Reload Idle Only"), QMessageBox::AcceptRole);
+    box->setDefaultButton(box->addButton(QMessageBox::Cancel));
+    connect(box, &QMessageBox::buttonClicked, agents,
+            [start, sessionIds, stop, idleOnly](const QAbstractButton *clicked) {
+                if (clicked == stop || (idleOnly && clicked == idleOnly))
+                    start(sessionIds, clicked == stop);
+            });
+    box->open();
 }
 
 AcpSwitchAgent::SessionState AiAgentDock::switchState(const QString &sessionId) const
@@ -690,8 +784,11 @@ AcpSwitchAgent::SessionState AiAgentDock::switchState(const Slot &slot) const
         const remote::ExecutionContext *ctx = slot.connection->executionContext();
         st.remote = ctx && ctx->isRemote();
         st.sourceIsClaudeCode = AcpSwitchAgent::isClaudeCodeAgent(slot.connection->definition());
-        st.backgroundWork = slot.connection->agentWorkPending()
+        // Its own work only: a team's members keep working while their
+        // orchestrator's agent is replaced.
+        st.backgroundWork = slot.connection->ownWorkPending()
             || slot.connection->backgroundTaskCount() > 0;
+        st.scheduledJobs = int(slot.connection->scheduledJobs().size());
     }
     st.switching = !slot.switchingTo.isEmpty();
     st.turnRunning = slot.model && slot.model->isProcessing();
@@ -733,49 +830,72 @@ void AiAgentDock::noteAppClosing()
     }
 }
 
+void AiAgentDock::addSwitchActions(QMenu *menu, const Slot &slot)
+{
+    if (!slot.connection || !m_registry || !m_agentManager)
+        return;
+    const AcpSwitchAgent::Block block = AcpSwitchAgent::blockReason(switchState(slot));
+    menu->setToolTipsVisible(true);
+    // Why nothing can be picked comes first.
+    if (block != AcpSwitchAgent::Block::None) {
+        menu->addAction(AcpSwitchAgent::blockText(block, slot.connection->backgroundTaskCount()))
+            ->setEnabled(false);
+    }
+    if (block == AcpSwitchAgent::Block::Remote || block == AcpSwitchAgent::Block::SourceNotClaudeCode)
+        return;
+    menu->addSection(tr("Continue this session with"));
+    const QString tip = tr("Copies the conversation into this agent's Claude Code folder and resumes it "
+                           "there.\nThinking from Sonnet / Haiku 5.5 does not carry across accounts, and "
+                           "the first reply starts without a cache.");
+    const QString currentId = slot.connection->definition().id;
+    const QList<AcpAgentDefinition> targets = AcpSwitchAgent::claudeCodeAgents(m_registry->agents());
+    for (const AcpAgentDefinition &agent : targets) {
+        QAction *action = menu->addAction(acpAgentIcon(agent, palette()), agent.name);
+        if (agent.id == currentId) {
+            action->setCheckable(true);
+            action->setChecked(true);
+            action->setEnabled(false);
+            continue;
+        }
+        action->setToolTip(tip);
+        action->setEnabled(block == AcpSwitchAgent::Block::None);
+        // Queued past the menu's close; the manager checks everything again.
+        connect(action, &QAction::triggered, m_agentManager,
+                [agents = m_agentManager, sessionId = slot.sessionId, targetId = agent.id]() {
+                    agents->switchAgent(sessionId, targetId);
+                },
+                Qt::QueuedConnection);
+    }
+}
+
 void AiAgentDock::onAgentMenuRequested(const QPoint &globalPos)
 {
-    Slot *slot = currentSlot();
+    const Slot *slot = currentSlot();
     if (!slot || !slot->connection || !m_registry || !m_agentManager)
         return;
     const QString sessionId = slot->sessionId;
-    const AcpSwitchAgent::SessionState st = switchState(*slot);
-    const AcpSwitchAgent::Block block = AcpSwitchAgent::blockReason(st);
-    const QString currentId = slot->connection->definition().id;
-    const int backgroundCount = slot->connection->backgroundTaskCount();
+    const AcpAgentDefinition agent = slotAgent(*slot);
+    const QStringList sameAgent = m_agentManager->sessionsOfAgent(agent.id);
 
-    QMenu menu(this);
-    menu.setToolTipsVisible(true);
-    // Why nothing can be picked comes first.
-    if (block != AcpSwitchAgent::Block::None)
-        menu.addAction(AcpSwitchAgent::blockText(block, backgroundCount))->setEnabled(false);
-    if (block != AcpSwitchAgent::Block::Remote && block != AcpSwitchAgent::Block::SourceNotClaudeCode) {
-        menu.addSection(tr("Continue this session with"));
-        const QString tip = tr("Copies the conversation into this agent's Claude Code folder and resumes it "
-                               "there.\nThinking from Sonnet / Haiku 5.5 does not carry across accounts, and "
-                               "the first reply starts without a cache.");
-        const QList<AcpAgentDefinition> targets = AcpSwitchAgent::claudeCodeAgents(m_registry->agents());
-        for (const AcpAgentDefinition &agent : targets) {
-            QAction *action = menu.addAction(acpAgentIcon(agent, palette()), agent.name);
-            if (agent.id == currentId) {
-                action->setCheckable(true);
-                action->setChecked(true);
-                action->setEnabled(false);
-                continue;
-            }
-            action->setData(agent.id);
-            action->setToolTip(tip);
-            action->setEnabled(block == AcpSwitchAgent::Block::None);
-        }
+    auto *menu = new QMenu(this);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    menu->setToolTipsVisible(true);
+    QAction *reload = menu->addAction(acpReloadIcon(palette()), tr("Reload Agent"));
+    reload->setToolTip(tr("Restarts the agent with its current settings, sign-in and version. "
+                          "The conversation is kept."));
+    reload->setEnabled(slot->switchingTo.isEmpty());
+    connect(reload, &QAction::triggered, this, [this, sessionId]() { requestReload({sessionId}); });
+    if (sameAgent.size() > 1) {
+        const QString name = QString(agent.name).replace(QLatin1Char('&'), QLatin1String("&&"));
+        QAction *all = menu->addAction(tr("Reload All Sessions of %1 (%2)").arg(name).arg(sameAgent.size()));
+        connect(all, &QAction::triggered, this, [this, agentId = agent.id]() {
+            if (m_agentManager)
+                requestReload(m_agentManager->sessionsOfAgent(agentId));
+        });
     }
-    const QAction *chosen = menu.exec(globalPos);
-    if (!chosen)
-        return;
-    const QString targetId = chosen->data().toString();
-    // The menu ran a nested event loop: the slot may be gone.
-    if (targetId.isEmpty() || !slotById(sessionId))
-        return;
-    m_agentManager->switchAgent(sessionId, targetId);
+    menu->addSeparator();
+    addSwitchActions(menu, *slot);
+    menu->popup(globalPos);
 }
 
 AiAgentDock::~AiAgentDock()
@@ -1329,6 +1449,12 @@ AcpConnection *AiAgentDock::connectionFor(const QString &sessionId) const
     return slot ? slot->connection : nullptr;
 }
 
+bool AiAgentDock::isReplacingAgent(const QString &sessionId) const
+{
+    const Slot *slot = slotById(sessionId);
+    return slot && !slot->switchingTo.isEmpty();
+}
+
 bool AiAgentDock::hasAgentExited(const QString &sessionId) const
 {
     const Slot *slot = slotById(sessionId);
@@ -1418,6 +1544,13 @@ void AiAgentDock::ensureStrip()
             // Queued past the menu's close: the prompt is modal.
             QMetaObject::invokeMethod(this, [this, id]() { promptRenameSession(id); }, Qt::QueuedConnection);
         });
+        // A team's number reloads every agent of the run.
+        QStringList ids;
+        for (const int i : entries.at(entry).slotIndexes)
+            ids.append(sessionIdAt(i));
+        const bool team = !entries.at(entry).runId.isEmpty();
+        connect(menu->addAction(acpReloadIcon(palette()), team ? tr("Reload Team") : tr("Reload Agent")),
+                &QAction::triggered, this, [this, ids]() { requestReload(ids); });
         menu->popup(globalPos);
     });
     connect(m_strip, &QObject::destroyed, this, [this]() {
@@ -1603,6 +1736,8 @@ void AiAgentDock::refreshAgentButton()
     button.name = def.name;
     button.icon = acpAgentIcon(def, palette());
     button.switchingTo = open.switchingTo;
+    button.reloading = open.reloading;
+    button.reloadIcon = acpReloadIcon(palette());
     QString tip = tr("Agent: %1").arg(def.name);
     if (open.model) {
         const AcpProtocol::AcpAgentInfo &info = open.model->agentInfo();
@@ -1610,7 +1745,7 @@ void AiAgentDock::refreshAgentButton()
         if (!adapter.isEmpty())
             tip += QLatin1Char('\n') + (info.version.isEmpty() ? adapter : adapter + QLatin1Char(' ') + info.version);
     }
-    tip += QLatin1Char('\n') + tr("Click to continue this session with another agent");
+    tip += QLatin1Char('\n') + tr("Click to reload it or continue this session with another agent");
     button.tooltip = tip;
     m_titleBar->setAgentButton(button);
 }

@@ -460,18 +460,29 @@ void AcpSessionView::buildUi()
     m_bannerClose->setToolTip(tr("Close"));
     m_bannerClose->setAccessibleName(tr("Close"));
     connect(m_bannerClose, &QToolButton::clicked, this, &AcpSessionView::clearBanner);
-    // Optional action ("Restart") offered by some banners; hidden otherwise.
-    m_bannerAction = new QToolButton(m_banner);
-    m_bannerAction->setObjectName(QStringLiteral("chatBannerAction"));
-    m_bannerAction->setAutoRaise(true);
-    m_bannerAction->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    m_bannerAction->hide();
+    // Optional actions ("Reload", "Restart") offered by some banners; hidden otherwise.
+    const auto makeBannerAction = [this](const QString &name) {
+        auto *btn = new QToolButton(m_banner);
+        btn->setObjectName(name);
+        btn->setAutoRaise(true);
+        btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        btn->hide();
+        return btn;
+    };
+    // Copied before the call: an action may set another banner.
+    m_bannerAction = makeBannerAction(QStringLiteral("chatBannerAction"));
     connect(m_bannerAction, &QToolButton::clicked, this, [this]() {
-        if (m_bannerActionFn)
-            m_bannerActionFn();
+        if (const auto action = m_bannerActionFn)
+            action();
+    });
+    m_bannerAction2 = makeBannerAction(QStringLiteral("chatBannerSecondAction"));
+    connect(m_bannerAction2, &QToolButton::clicked, this, [this]() {
+        if (const auto action = m_bannerAction2Fn)
+            action();
     });
     banL->addWidget(m_bannerLabel, 1);
     banL->addWidget(m_bannerAction, 0, Qt::AlignTop);
+    banL->addWidget(m_bannerAction2, 0, Qt::AlignTop);
     banL->addWidget(m_bannerClose, 0, Qt::AlignTop);
     m_banner->setProperty("bannerKind", QStringLiteral("info"));
     m_banner->hide();
@@ -1141,7 +1152,8 @@ void AcpSessionView::setBanner(const QString &text, BannerKind kind)
         clearBanner();
         return;
     }
-    setBannerAction({}, {}); // a banner that offers one sets it after this
+    setBannerAction({}, {}); // a banner that offers some sets them after this
+    setBannerSecondAction({}, {});
     m_bannerLabel->setText(text);
     QString kindStr;
     switch (kind) {
@@ -1171,10 +1183,38 @@ void AcpSessionView::setBannerAction(const QString &label, std::function<void()>
     m_bannerAction->setVisible(!label.isEmpty() && m_bannerActionFn);
 }
 
+void AcpSessionView::setBannerSecondAction(const QString &label, std::function<void()> action)
+{
+    if (!m_bannerAction2)
+        return;
+    m_bannerAction2Fn = std::move(action);
+    m_bannerAction2->setText(label);
+    m_bannerAction2->setVisible(!label.isEmpty() && m_bannerAction2Fn);
+}
+
+void AcpSessionView::showAgentExited(int exitCode)
+{
+    setBanner(tr("Agent exited (code %1). Reload it to continue this conversation, or restart for a new one.")
+                  .arg(exitCode),
+              BannerKind::Error);
+    setBannerAction(tr("Reload"), [this]() { emit reloadRequested(); });
+    setBannerSecondAction(tr("Restart"), [this]() { emit retryRequested(); });
+}
+
+void AcpSessionView::showReloadError(const QString &reason)
+{
+    setBanner(tr("Can't reload the agent: %1").arg(reason), BannerKind::Error);
+    setBannerAction(tr("Reload"), [this]() { emit reloadRequested(); });
+    // Without a working agent the session needs another way on.
+    if (m_resumeBlocked || (m_connection && m_connection->processFinished()))
+        setBannerSecondAction(tr("Restart"), [this]() { emit restartAfterFailureRequested(); });
+}
+
 void AcpSessionView::clearBanner()
 {
     if (!m_banner) return;
     setBannerAction({}, {});
+    setBannerSecondAction({}, {});
     m_bannerLabel->clear();
     m_banner->setProperty("bannerKind", QStringLiteral("info"));
     m_banner->style()->unpolish(m_banner);
@@ -1214,6 +1254,7 @@ void AcpSessionView::rebind(AcpSessionModel *model, AcpConnection *connection)
     m_parked = {};
     m_resumeBlocked = false;
     m_switchingTo.clear();
+    m_reloading = false;
     // A new conversation: nothing switched; its own (or the default) prewalk model.
     m_prewalk.reset();
     loadPrewalkTarget();
@@ -1361,7 +1402,6 @@ void AcpSessionView::rebindConnection(AcpConnection *connection)
     m_savedPrefsApplied = false;
     m_pendingEffort = {};
     ++m_scheduledRev;
-    m_parked = {};
     m_resumeBlocked = false;
     if (m_debugDialog && m_debugDialogText && m_connection) {
         m_debugDialogText->setPlainText(m_connection->debugLog().join(QLatin1Char('\n')));
@@ -1379,18 +1419,29 @@ void AcpSessionView::rebindConnection(AcpConnection *connection)
     refreshAuthActions();
     refreshBackgroundTasksStrip();
     refreshWaiting();
+    // A prompt parked behind the old agent's resume goes out once the new one
+    // is ready (onConnectionReady).
+    setInputPlaceholder(m_parked.active ? tr("Resuming session…") : tr("Send a message"));
+    if (m_parked.active && m_connection && m_connection->needsResume())
+        m_connection->wake();
     updateSendButton();
+    // Prompts queued behind a turn that a reload cut short.
+    if (m_promptQueue.size() > 0)
+        scheduleFlushQueuedPrompt();
 }
 
-void AcpSessionView::setSwitching(const QString &targetName)
+void AcpSessionView::setSwitching(const QString &targetName, bool reloading)
 {
+    m_reloading = reloading && !targetName.isEmpty();
     if (m_switchingTo == targetName)
         return;
     m_switchingTo = targetName;
-    if (!m_switchingTo.isEmpty())
-        setInputPlaceholder(tr("Switching to %1…").arg(m_switchingTo));
-    else if (!m_resumeBlocked)
-        setInputPlaceholder(tr("Send a message"));
+    if (!m_switchingTo.isEmpty()) {
+        setInputPlaceholder(m_reloading ? tr("Reloading %1…").arg(m_switchingTo)
+                                        : tr("Switching to %1…").arg(m_switchingTo));
+    } else if (!m_resumeBlocked) {
+        setInputPlaceholder(m_parked.active ? tr("Resuming session…") : tr("Send a message"));
+    }
     updateSendButton();
 }
 
@@ -1607,10 +1658,11 @@ void AcpSessionView::onResumeFailed(const QString &reason)
     }
     m_parked = {};
     m_resumeBlocked = true;
-    setInputPlaceholder(tr("Restart to start a new session"));
+    setInputPlaceholder(tr("Reload to try again, or restart for a new session"));
     updateSendButton();
     setBanner(tr("Can't continue this session: %1").arg(reason), BannerKind::Error);
-    setBannerAction(tr("Restart"), [this]() { emit restartAfterFailureRequested(); });
+    setBannerAction(tr("Reload"), [this]() { emit reloadRequested(); });
+    setBannerSecondAction(tr("Restart"), [this]() { emit restartAfterFailureRequested(); });
 }
 
 void AcpSessionView::insertTimelineWidget(QWidget *w, bool syncWidth)
@@ -3672,10 +3724,15 @@ void AcpSessionView::updateSendButton()
     m_sendBtn->setEnabled(hasContent && !composerLocked());
 }
 
+bool AcpSessionView::agentGone() const
+{
+    return m_connection && m_connection->processFinished();
+}
+
 bool AcpSessionView::composerLocked() const
 {
     // Switching agents, resuming a restored session, or a resume that failed
-    // (only Restart helps then).
+    // (only Reload or Restart helps then).
     return !m_switchingTo.isEmpty() || m_parked.active || m_resumeBlocked;
 }
 
@@ -3713,7 +3770,7 @@ void AcpSessionView::scheduleFlushQueuedPrompt()
         if (!guard)
             return;
         if (guard->m_model && !guard->m_model->isProcessing() && !guard->composerLocked()
-            && guard->m_promptQueue.size() > 0) {
+            && !guard->agentGone() && guard->m_promptQueue.size() > 0) {
             guard->scheduleFlushQueuedPrompt();
         }
     });
@@ -3721,7 +3778,8 @@ void AcpSessionView::scheduleFlushQueuedPrompt()
 
 void AcpSessionView::flushQueuedPrompt()
 {
-    if (!m_connection || !m_model || composerLocked())
+    // Queued prompts wait for a reload instead of failing on a dead agent.
+    if (!m_connection || !m_model || composerLocked() || agentGone())
         return;
     const bool processing = m_model->isProcessing();
     auto item = m_promptQueue.takeNextIfIdle(processing);
@@ -3821,9 +3879,10 @@ QString AcpSessionView::sendFromComposer(const QString &text)
     if (!m_connection || !m_model || !m_input)
         return tr("This chat has no agent connection.");
     if (!m_switchingTo.isEmpty())
-        return tr("The session is switching to %1.").arg(m_switchingTo);
+        return m_reloading ? tr("The session's agent is reloading.")
+                           : tr("The session is switching to %1.").arg(m_switchingTo);
     if (m_resumeBlocked)
-        return tr("The session could not be resumed; restart it first.");
+        return tr("The session could not be resumed; reload or restart it first.");
     if (m_parked.active)
         return tr("A prompt is already waiting for the agent to connect.");
     if (text.trimmed().isEmpty())

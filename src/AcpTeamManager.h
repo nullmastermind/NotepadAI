@@ -147,6 +147,9 @@ private:
     void onSessionClosing(const QString &sessionId);
     void onSessionReplaced(const QString &oldSessionId, const QString &newSessionId);
     void onConnectionReplaced(const QString &sessionId);
+    // Switch agent on a participant: the run remembers it, so a new chat or a
+    // reopened member runs the same agent. The saved team is not touched.
+    void rememberAgent(Run &run, const QString &participant, const QString &agentId);
 
     Run *runOf(const QString &runId) const;
     Run *ensureRun(const QString &runId, const QJsonObject &team);

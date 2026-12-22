@@ -28,6 +28,8 @@
 #include "TranslationManager.h"
 #include "ApplicationSettings.h"
 #include "AcpAgentManager.h"
+#include "AcpConnection.h"
+#include "UserEnvironment.h"
 #include "AcpTeamManager.h"
 #include "CronExpression.h"
 #include "AcpAgentDefinition.h"
@@ -236,6 +238,10 @@ bool NotepadNextApplication::init()
         recentFilesListManager = new RecentFilesListManager(this);
         recentWorkspacesListManager = new RecentFilesListManager(this, /*maxFiles=*/100);
         editorManager = new EditorManager(settings, this);
+        // Agents start with the user's current Windows variables, not the ones
+        // NotepadAI was started with.
+        UserEnvironment::captureBaseline();
+        AcpConnection::setBaseEnvironmentProvider(&UserEnvironment::current);
         aiAgentManager_ = new AcpAgentManager(settings, this);
         aiAgentManager_->setScheduledNextFireProvider([](const QString &cron, qint64 fromMs) -> qint64 {
             const auto expr = CronExpression::parse(cron);

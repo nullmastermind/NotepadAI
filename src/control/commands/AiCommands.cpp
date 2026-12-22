@@ -188,7 +188,9 @@ QJsonObject sessionJson(AiAgentDock *dock, const QString &sessionId, bool detail
                   {QStringLiteral("waitingForUser"), waiting},
                   // What a /wait after a prompt waits for: the turn ended, or
                   // it needs an answer (a permission asked mid-turn included).
-                  {QStringLiteral("settled"), !working || waiting}};
+                  {QStringLiteral("settled"), !working || waiting},
+                  // Switch agent or reload under way; its outcome is a notice in the chat.
+                  {QStringLiteral("reloading"), dock->isReplacingAgent(sessionId)}};
     if (const AcpSessionModel *model = dock->modelFor(sessionId)) {
         if (!model->sessionName().isEmpty())
             o.insert(QStringLiteral("name"), model->sessionName());
@@ -976,7 +978,8 @@ void Registrar::ai()
         });
 
     add(QStringLiteral("ai.retry"),
-        QStringLiteral("Restart a session whose agent exited (the chat's Retry); a running agent has nothing to retry"),
+        QStringLiteral("Start a new session in place of one whose agent exited (the chat's Restart); ai.reload keeps "
+                       "the conversation instead"),
         true, {sessionArgSpec()}, [w = w, sessionArg, showSession, idOf](const CommandContext &ctx) {
             AiAgentDock *dock = nullptr;
             AcpSessionView *view = sessionArg(ctx, &dock);
@@ -1270,6 +1273,108 @@ void Registrar::ai()
             if (!reset.isEmpty())
                 result.insert(QStringLiteral("membersReset"), QJsonArray::fromStringList(reset));
             ctx.ok(result);
+        });
+
+    add(QStringLiteral("ai.reload"),
+        QStringLiteral("Restart a session's agent with its current settings, environment, sign-in and version, "
+                       "keeping the conversation (after ai.updateAgent, an update of the agent, a new login...). "
+                       "ai.state `reloading` turns false when it is done; the chat then shows a notice"),
+        true,
+        {sessionArgSpec(),
+         optional(QStringLiteral("force"), ArgType::Bool,
+                  QStringLiteral("stop the turn, goal or background work it is doing and reload anyway"))},
+        [w = w, sessionArg, idOf, showSession](const CommandContext &ctx) {
+            AiAgentDock *dock = nullptr;
+            AcpSessionView *view = sessionArg(ctx, &dock);
+            if (!view)
+                return;
+            const QString id = idOf(dock, view);
+            AcpAgentManager *agents = w->app->getAiAgentManager();
+            const bool force = ctx.flag(QStringLiteral("force"));
+            const AcpSwitchAgent::Block block = agents->reloadBlock(id);
+            if (block == AcpSwitchAgent::Block::Switching) {
+                ctx.fail(409, AcpSwitchAgent::blockText(block));
+                return;
+            }
+            if (block != AcpSwitchAgent::Block::None && !force) {
+                ctx.fail(409,
+                         QStringLiteral("%1; pass force: true to stop that and reload")
+                             .arg(AcpSwitchAgent::blockText(block, dock->connectionFor(id)->backgroundTaskCount())),
+                         {{QStringLiteral("needs"), QStringLiteral("force")}});
+                return;
+            }
+            showSession(ctx, dock, id);
+            if (const QString error = agents->reloadSession(id, force); !error.isEmpty()) {
+                ctx.fail(422, error);
+                return;
+            }
+            ctx.ok(sessionJson(dock, id, false));
+        });
+
+    add(QStringLiteral("ai.reloadAll"),
+        QStringLiteral("Reload (see ai.reload) every open session of an agent, or every session of a team run"), true,
+        {optional(QStringLiteral("agent"), ArgType::String, QStringLiteral("agent id from ai.agents")),
+         optional(QStringLiteral("run"), ArgType::String, QStringLiteral("instead of `agent`: run id from ai.teamRuns")),
+         oneOf(QStringLiteral("busy"), {QStringLiteral("stop"), QStringLiteral("skip")},
+               QStringLiteral("sessions that are working: stop their work and reload them, or leave them alone. "
+                              "Required when one is working"))},
+        [w = w](const CommandContext &ctx) {
+            AcpAgentManager *agents = w->app->getAiAgentManager();
+            const AcpTeamManager *teams = w->app->getAiTeamManager();
+            const QString agent = ctx.str(QStringLiteral("agent"));
+            const QString run = ctx.str(QStringLiteral("run"));
+            if (agent.isEmpty() == run.isEmpty()) {
+                ctx.fail(400, QStringLiteral("give `agent` or `run`"));
+                return;
+            }
+            const QStringList ids = !agent.isEmpty() ? agents->sessionsOfAgent(agent)
+                                    : teams          ? QStringList(teams->runSessions(run).values())
+                                                     : QStringList();
+            if (ids.isEmpty()) {
+                ctx.fail(404, !agent.isEmpty()
+                                  ? QStringLiteral("no open session runs agent '%1'; ai.sessions lists them").arg(agent)
+                                  : QStringLiteral("no team run '%1'; ai.teamRuns lists them").arg(run));
+                return;
+            }
+            QStringList working;
+            for (const QString &id : ids) {
+                const AcpSwitchAgent::Block block = agents->reloadBlock(id);
+                if (block != AcpSwitchAgent::Block::None && block != AcpSwitchAgent::Block::Switching)
+                    working.append(id);
+            }
+            if (!working.isEmpty() && !ctx.has(QStringLiteral("busy"))) {
+                ctx.fail(409,
+                         QStringLiteral("%1 of these sessions are working; pass busy: stop or skip").arg(working.size()),
+                         {{QStringLiteral("needs"), QStringLiteral("busy")},
+                          {QStringLiteral("working"), QJsonArray::fromStringList(working)}});
+                return;
+            }
+            const bool stop = ctx.str(QStringLiteral("busy")) == QLatin1String("stop");
+            QStringList reloading;
+            QStringList skipped;
+            QJsonObject errors;
+            for (const QString &id : ids) {
+                const AcpSwitchAgent::Block block = agents->reloadBlock(id);
+                if (block == AcpSwitchAgent::Block::Switching || (block != AcpSwitchAgent::Block::None && !stop)) {
+                    skipped.append(id);
+                    continue;
+                }
+                const QString error = agents->reloadSession(id, stop);
+                if (error.isEmpty())
+                    reloading.append(id);
+                else
+                    errors.insert(id, error);
+            }
+            if (AiAgentDock *dock = reloading.isEmpty() ? nullptr : agents->dockOf(reloading.constFirst()))
+                ctx.reveal(dock);
+            QJsonObject result{{QStringLiteral("reloading"), QJsonArray::fromStringList(reloading)},
+                               {QStringLiteral("skipped"), QJsonArray::fromStringList(skipped)}};
+            if (!errors.isEmpty())
+                result.insert(QStringLiteral("errors"), errors);
+            if (reloading.isEmpty() && !errors.isEmpty())
+                ctx.fail(422, QStringLiteral("no session could be reloaded"), result);
+            else
+                ctx.ok(result);
         });
 
     add(QStringLiteral("ai.switchAgent"),

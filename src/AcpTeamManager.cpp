@@ -97,6 +97,18 @@ AcpTeamManager::AcpTeamManager(AcpAgentManager *agents, ApplicationSettings *set
     connect(agents, &AcpAgentManager::sessionClosing, this, &AcpTeamManager::onSessionClosing);
     connect(agents, &AcpAgentManager::sessionReplaced, this, &AcpTeamManager::onSessionReplaced);
     connect(agents, &AcpAgentManager::sessionConnectionReplaced, this, &AcpTeamManager::onConnectionReplaced);
+    // Messages that came meanwhile go to the agent it kept. One a failed
+    // reload left without any waits for the user: starting it over here would
+    // drop the conversation they wanted to keep.
+    connect(agents, &AcpAgentManager::agentReplaceFailed, this, [this](const QString &sessionId) {
+        const Binding b = m_bindings.value(sessionId);
+        Run *run = runOf(b.runId);
+        const AcpConnection *conn = m_agents->connectionFor(sessionId);
+        if (run && conn && !conn->processFinished()
+            && (run->router.hasDeliverable(b.participant) || run->router.resetDue(b.participant))) {
+            deliver(*run, b.participant);
+        }
+    });
 }
 
 AcpTeamManager::~AcpTeamManager()
@@ -499,11 +511,38 @@ void AcpTeamManager::onConnectionReplaced(const QString &sessionId)
     if (!m_bindings.contains(sessionId))
         return;
     wire(sessionId);
-    // Messages or a reset that came during the switch were waiting on it.
     const Binding b = m_bindings.value(sessionId);
+    if (Run *run = runOf(b.runId)) {
+        if (const AcpConnection *conn = m_agents->connectionFor(sessionId))
+            rememberAgent(*run, b.participant, conn->definition().id);
+        refreshExternalWork(*run);
+        // The new connection's probe was set after the dock painted its mark.
+        if (AcpConnection *conn = m_agents->connectionFor(sessionId); conn && b.participant == kOrchestrator)
+            conn->notifyExternalWorkChanged();
+    }
+    // Messages or a reset that came during the switch were waiting on it.
     if (Run *run = runOf(b.runId);
         run && (run->router.hasDeliverable(b.participant) || run->router.resetDue(b.participant))) {
         deliver(*run, b.participant);
+    }
+}
+
+void AcpTeamManager::rememberAgent(Run &run, const QString &participant, const QString &agentId)
+{
+    if (agentId.isEmpty() || AcpTeam::agentIdOf(run.router.team(), participant) == agentId
+        || !run.router.setAgent(participant, agentId)) {
+        return;
+    }
+    // Every session of the run keeps the team in its history: after a restart
+    // whichever is restored first rebuilds the run.
+    const QJsonObject team = AcpTeam::toJson(run.router.team());
+    for (const QString &sessionId : std::as_const(run.sessionOf)) {
+        AcpSessionModel *model = m_agents->modelFor(sessionId);
+        if (!model || model->teamInfo().isEmpty())
+            continue;
+        AcpSessionModel::TeamInfo info = model->teamInfo();
+        info.team = team;
+        model->setTeamInfo(info);
     }
 }
 
@@ -604,6 +643,9 @@ void AcpTeamManager::deliver(Run &run, const QString &participant)
         scheduleReset(run.id, participant);
         return;
     }
+    // Its agent is being reloaded or switched: onConnectionReplaced delivers.
+    if (m_agents->isReplacingAgent(sessionId))
+        return;
     AiAgentDock *dock = m_agents->dockOf(sessionId);
     if (dock && dock->hasAgentExited(sessionId)) {
         // The user's own session restarts only when they click Restart; its
@@ -714,7 +756,9 @@ void AcpTeamManager::finishTurn(Run &run, const QString &participant)
     AcpConnection *conn = m_agents->connectionFor(sessionId);
     AcpTeamRouter::TurnEnd end = AcpTeamRouter::TurnEnd::Completed;
     QString reply;
-    if (!conn || conn->processFinished()) {
+    if (conn && conn->isStopping()) {
+        end = AcpTeamRouter::TurnEnd::Cancelled; // the user reloaded it mid-turn
+    } else if (!conn || conn->processFinished()) {
         end = AcpTeamRouter::TurnEnd::Exited; // agentExited follows promptEnded
         reply = lastReply(m_agents->modelFor(sessionId));
     } else if (conn->turnCancelled()) {

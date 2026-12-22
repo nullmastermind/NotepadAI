@@ -35,4 +35,7 @@ QIcon acpAgentBrandIcon(const QString &brandKey, const QPalette &palette);
 // otherwise the explicit or detected brand mark, otherwise the generic glyph.
 QIcon acpAgentIcon(const AcpAgentDefinition &def, const QPalette &palette);
 
+// The Reload agent glyph, tinted like the marks above.
+QIcon acpReloadIcon(const QPalette &palette);
+
 #endif // ACP_AGENT_ICONS_H

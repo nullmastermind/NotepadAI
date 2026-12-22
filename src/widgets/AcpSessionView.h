@@ -128,12 +128,19 @@ public:
     // new model. The view widget itself survives.
     void rebind(AcpSessionModel *model, AcpConnection *connection);
 
-    // Switch agent: the same session continues on `connection`. Transcript,
-    // queue and draft state stay; the session's model / mode / effort are
-    // re-applied once the new agent's catalogs arrive.
+    // Switch agent, reload: the same session continues on `connection`.
+    // Transcript, queue, question form, a parked prompt and draft state stay;
+    // the session's model / mode / effort are re-applied once the new agent's
+    // catalogs arrive.
     void rebindConnection(AcpConnection *connection);
-    // Composer locked while the session moves to `targetName` (empty = done).
-    void setSwitching(const QString &targetName);
+    // Composer locked while the session moves to `targetName`, or while that
+    // agent is `reloading` (empty = done).
+    void setSwitching(const QString &targetName, bool reloading = false);
+    // The agent's process ended: says so, with Reload (same conversation) and
+    // Restart (new session).
+    void showAgentExited(int exitCode);
+    // A reload that did not start: why.
+    void showReloadError(const QString &reason);
 
     // Started by a scheduled task: nobody answers forms until the user sends a
     // message here. A running goal makes the session unattended too.
@@ -266,7 +273,10 @@ signals:
     void promptDispatched(const QString &marker, bool fromGoalAgent);
     // Improve prompt ended: the improved text (now in the composer), or the error.
     void improveSettled(bool ok, const QString &textOrError);
+    // Restart on the "Agent exited" banner: a new session.
     void retryRequested();
+    // Reload on the exited / "can't continue" banner: same conversation.
+    void reloadRequested();
     // Ctrl+N in the composer (the user wants a new chat). The dock decides
     // whether to confirm before forwarding to the manager; a team run's
     // orchestrator starts its members over too.
@@ -539,8 +549,12 @@ private:
     QString modelLabel(const QString &modelId) const;
     // Sending is impossible right now: switching agents, resuming, or resume failed.
     bool composerLocked() const;
-    // A banner button (e.g. Restart); setBanner() clears it.
+    // The agent's process ended and nothing replaced it yet.
+    bool agentGone() const;
+    // A banner button (e.g. Reload) and a second one beside it; setBanner()
+    // clears both.
     void setBannerAction(const QString &label, std::function<void()> action);
+    void setBannerSecondAction(const QString &label, std::function<void()> action);
 
     void applyChatFont();
 
@@ -574,6 +588,8 @@ private:
     QLabel *m_bannerLabel = nullptr;
     QToolButton *m_bannerAction = nullptr;
     std::function<void()> m_bannerActionFn;
+    QToolButton *m_bannerAction2 = nullptr; // beside it: the other way out
+    std::function<void()> m_bannerAction2Fn;
     QToolButton *m_bannerClose = nullptr;
 
     // ACP debug log popup (non-modal, lazily created on first click).
@@ -780,8 +796,9 @@ private:
         bool active = false;
     };
     ParkedSend m_parked;
-    bool m_resumeBlocked = false; // resume failed: only Restart helps
-    QString m_switchingTo;        // agent the session is moving to
+    bool m_resumeBlocked = false; // resume failed: only Reload or Restart helps
+    QString m_switchingTo;        // agent the session is moving to, or being reloaded
+    bool m_reloading = false;     // m_switchingTo is a reload
 
     // Auto-scroll state. The transcript is "stuck to the bottom" when the
     // user is parked at (or within a few px of) the maximum scroll value.

@@ -51,6 +51,21 @@ Block blockReason(const SessionState &state)
     return Block::None;
 }
 
+Block reloadBlock(const SessionState &state)
+{
+    if (state.switching)
+        return Block::Switching;
+    if (state.goalActive)
+        return Block::GoalActive;
+    if (state.turnRunning)
+        return Block::TurnRunning;
+    if (state.backgroundWork)
+        return Block::BackgroundWork;
+    if (state.scheduledJobs > 0)
+        return Block::ScheduledWork;
+    return Block::None;
+}
+
 QString blockText(Block block, int backgroundCount)
 {
     switch (block) {
@@ -75,6 +90,8 @@ QString blockText(Block block, int backgroundCount)
             : QCoreApplication::translate("AcpSwitchAgent", "Background work is still running");
     case Block::PromptsQueued:
         return QCoreApplication::translate("AcpSwitchAgent", "Prompts are queued");
+    case Block::ScheduledWork:
+        return QCoreApplication::translate("AcpSwitchAgent", "The agent has scheduled wake-ups, which end with it");
     }
     return {};
 }
@@ -113,6 +130,16 @@ qint64 newestConversationMs(const QVector<AcpMessage> &messages)
             || m.role == QLatin1String("thought")) {
             newest = qMax(newest, m.timestamp);
         }
+    }
+    return newest;
+}
+
+qint64 newestPromptMs(const QVector<AcpMessage> &messages)
+{
+    qint64 newest = -1;
+    for (const AcpMessage &m : messages) {
+        if (!m.fromGoalJudge && m.role == QLatin1String("user"))
+            newest = qMax(newest, m.timestamp);
     }
     return newest;
 }

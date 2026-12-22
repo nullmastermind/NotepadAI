@@ -74,6 +74,9 @@ public:
     explicit AcpTeamRouter(AcpTeam::Definition team);
 
     const AcpTeam::Definition &team() const { return m_team; }
+    // The agent that runs `participant` from now on, in this run only (the
+    // user switched its session). False for a participant the run lacks.
+    bool setAgent(const QString &participant, const QString &agentId);
     const QStringList &participants() const { return m_participants; }
     bool isParticipant(const QString &name) const { return m_participants.contains(name); }
 

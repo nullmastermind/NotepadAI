@@ -35,6 +35,7 @@
 #include "AcpConnection.h" // AcpConnection::RemoteChannelBuilder
 #include "AcpModelCatalog.h"
 #include "AcpSessionModel.h" // AcpSessionModel::TeamInfo
+#include "AcpSwitchAgent.h"
 
 class QThread;
 class QTimer;
@@ -179,6 +180,24 @@ public:
     // unless AcpSwitchAgent::blockReason() allows it.
     void switchAgent(const QString &sessionId, const QString &targetAgentId);
 
+    // Reload agent (GLOSSARY, ADR 0003): restart the agent of `sessionId` with
+    // its current settings, environment, sign-in and binary, and continue the
+    // same conversation through session/resume. An idle session's new agent
+    // resumes before the old one stops, so a failure leaves the old one
+    // running. Work reloadBlock() names is only cut short with `stopRunning`:
+    // the old agent then ends first. A restored session not started yet just
+    // takes the new settings. Returns why it did not start, empty when it did;
+    // the outcome arrives as a notice in the chat.
+    QString reloadSession(const QString &sessionId, bool stopRunning = false);
+    // What a reload of `sessionId` would cut short now.
+    AcpSwitchAgent::Block reloadBlock(const QString &sessionId) const;
+    // Every session with a chat that runs `agentId`, in panel order.
+    QStringList sessionsOfAgent(const QString &agentId) const;
+    // How a dialog names a session: its name, else "folder number".
+    QString sessionLabel(const QString &sessionId) const;
+    // A Switch agent or a reload is on its way.
+    bool isReplacingAgent(const QString &sessionId) const { return m_switching.contains(sessionId); }
+
     // Restored sessions: rebuild every session open at the last exit
     // (`Ai/OpenSessions`) with its transcript and a dormant connection that
     // resumes on the first prompt. Returns the new docks (parentless, for the
@@ -262,8 +281,10 @@ signals:
     void sessionClosing(const QString &sessionId);
     // restartSession replaced `oldSessionId` (gone) by `newSessionId`.
     void sessionReplaced(const QString &oldSessionId, const QString &newSessionId);
-    // Switch agent moved `sessionId` to a new connection.
+    // Switch agent or a reload moved `sessionId` to a new connection.
     void sessionConnectionReplaced(const QString &sessionId);
+    // A Switch agent or a reload failed; the session kept its old connection.
+    void agentReplaceFailed(const QString &sessionId);
 
 private slots:
     void onIdleReaperTick();
@@ -300,9 +321,11 @@ private:
     AiAgentDock *newDock(const QString &sessionId, const QString &agentName, const QString &projectId,
                          const QString &sshProfileId, AcpSessionModel *model, AcpConnection *conn);
 
-    // Switch agent steps (see switchAgent).
+    // Switch agent and reload steps (see switchAgent, reloadSession).
     struct SwitchOp
     {
+        bool reload = false;
+        bool stopping = false; // reload: waiting for the old agent to end
         QPointer<AcpConnection> target; // null while the session file is copied
         QPointer<AcpConnection> source;
         AcpAgentDefinition targetAgent;
@@ -313,6 +336,18 @@ private:
     void commitSwitch(const QString &sessionId, AcpConnection *target);
     void failSwitch(const QString &sessionId, const QString &reason, const AcpConnection *target = nullptr);
     void abortSwitch(const QString &sessionId);
+    // Copy / check Claude Code's session file when there is one, then
+    // startSwitchTarget.
+    void launchSwitchTarget(const QString &sessionId);
+    // Hand `sessionId` over to `conn`: model, dock and view wired, prompts the
+    // old connection never sent moved along, the old connection deleted.
+    void adoptConnection(const QString &sessionId, AcpConnection *conn, const QString &agentName);
+    // Tells a restored session's connection how its first prompt starts the
+    // agent: resume, a new session, or why it cannot continue.
+    static void prepareRestored(AcpConnection *conn, const AcpAgentDefinition &agent, bool agentMissing,
+                                const AcpSessionModel &model, const QString &cwd);
+    // Agent settings changed: sessions whose agent has not started yet take them.
+    void refreshDormantAgents();
     QHash<QString, SwitchOp> m_switching;
     // Session-file copies; owned so shutdown can wait for them.
     QThreadPool m_switchPool;

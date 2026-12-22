@@ -380,6 +380,21 @@ AcpTeamRouter::Outcome AcpTeamRouter::turnEnded(const QString &name, TurnEnd end
     return out;
 }
 
+bool AcpTeamRouter::setAgent(const QString &participant, const QString &agentId)
+{
+    if (participant == kOrchestrator) {
+        m_team.orchestratorAgentId = agentId;
+        return true;
+    }
+    for (AcpTeam::Member &member : m_team.members) {
+        if (member.name == participant) {
+            member.agentId = agentId;
+            return true;
+        }
+    }
+    return false;
+}
+
 AcpTeamRouter::Outcome AcpTeamRouter::sessionGone(const QString &name, qint64 nowMs)
 {
     return turnEnded(name, TurnEnd::Exited, QString(), nowMs);

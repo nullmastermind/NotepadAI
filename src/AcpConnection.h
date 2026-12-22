@@ -32,10 +32,12 @@
 #include <QSet>
 #include <QVector>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QString>
 #include <QStringList>
 
 #include <functional>
+#include <optional>
 
 #include "AcpAgentDefinition.h"
 #include "AcpCommandWatch.h"
@@ -108,6 +110,32 @@ public:
     // the registry at request time so the latest policy is always observed.
     void setAutoApprovePolicyProvider(std::function<QString()> provider);
     void setMcpServers(const QJsonArray &servers);
+    // The environment local agents start from, before their own `env` (default:
+    // this process's). The app injects one that follows the user's Windows
+    // variables (UserEnvironment::current). Set once at startup.
+    using EnvironmentProvider = std::function<QProcessEnvironment()>;
+    static void setBaseEnvironmentProvider(EnvironmentProvider provider);
+    static QProcessEnvironment baseEnvironment();
+    // The base environment this connection's local agent was started from;
+    // baseEnvironment() when it was never started.
+    QProcessEnvironment startEnvironment() const { return m_startEnv.value_or(baseEnvironment()); }
+
+    // Reload agent: end the agent process for good while this object still
+    // reports it. Cancels the turn, closes the session and stdin, kills it past
+    // kStopGraceMs; agentExited always follows, never from inside this call.
+    void stopAgent();
+    bool isStopping() const { return m_stopping; }
+    // The process ended while a turn was open: what the agent was writing then
+    // never reached its own transcript.
+    bool exitCutTurn() const { return m_exitCutTurn; }
+    // Prompts sent before the session was set up, for the connection that
+    // replaces this one. This connection no longer sends them.
+    struct PendingPrompt
+    {
+        QString text;
+        QList<QPair<QByteArray, QString>> images;
+    };
+    QList<PendingPrompt> takePendingPrompts();
     // Session name sent with the next session/new or session/resume (Claude
     // Code only: `_meta.claudeCode.options.extraArgs.name` -> `--name`, the
     // name ListAgents shows). A live session is renamed with `/rename`.
@@ -204,6 +232,9 @@ public:
     // after the last one) or a live Monitor watch. Scheduled wake-ups and cron
     // jobs are not counted.
     bool agentWorkPending() const;
+    // The same without the external work probe: what would be lost if this
+    // agent's process stopped.
+    bool ownWorkPending() const;
     // A permission request the user has not answered yet.
     bool hasPendingPermissions() const { return !m_pendingPermissions.isEmpty(); }
     // A call since the last prompt whose last status is `pending` (agy's
@@ -375,6 +406,8 @@ private:
     // Shared tail of session/new and session/resume: catalogs, initialized(),
     // flush of prompts queued meanwhile.
     void finishSessionSetup(const QJsonObject &result, const char *method);
+    // Raw session/close (when the agent takes it): nothing reads a reply.
+    void writeSessionClose();
     void failResume(const QString &reason);
 
     int sendRequest(const char *method, const QJsonValue &params, const Callback &cb);
@@ -583,6 +616,9 @@ private:
     std::function<bool()> m_externalWorkProbe;
     bool m_turnCancelled = false;
     bool m_processFinished = false;
+    bool m_stopping = false;    // stopAgent() called
+    bool m_exitCutTurn = false; // see exitCutTurn()
+    std::optional<QProcessEnvironment> m_startEnv; // set by spawnLocal
 
     QHash<QString, TerminalState> m_terminals;
     int m_nextTerminalSeq = 1;
@@ -591,10 +627,6 @@ private:
     // here when m_sessionId is still empty and flush the queue in the
     // session/new success callback — otherwise the prompt goes out with an
     // empty sessionId and the agent rejects it with "Session not found".
-    struct PendingPrompt {
-        QString text;
-        QList<QPair<QByteArray, QString>> images;
-    };
     QList<PendingPrompt> m_pendingPrompts;
     bool m_promptInFlight = false;
     int m_openPrompts = 0;

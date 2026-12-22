@@ -167,6 +167,14 @@ void LocalAcpProcessChannel::shutdown()
     new AgentProcessReaper(process, kShutdownGraceMs);
 }
 
+void LocalAcpProcessChannel::closeInput()
+{
+    if (m_process && m_process->state() == QProcess::Running)
+        m_process->closeWriteChannel(); // after what is still buffered went out
+    else
+        kill();
+}
+
 bool LocalAcpProcessChannel::isRunning() const
 {
     return m_process && m_process->state() != QProcess::NotRunning;

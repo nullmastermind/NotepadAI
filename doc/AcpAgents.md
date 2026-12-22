@@ -139,7 +139,6 @@ Single point of change: `AcpProtocol::kProtocolVersion` in `src/AcpProtocol.h`. 
 
 Out of scope for this change (deferred to future work):
 
-- `session/load` / `session/resume` recovery — history is written to disk, but reopening a workspace does not auto-rehydrate the prior session.
 - Markdown advanced rendering — no Mermaid, math (KaTeX), footnotes, or GitHub-style alerts.
 - Remote agent-registry browser / installable agent catalog.
 - Telegram or other external bridges.

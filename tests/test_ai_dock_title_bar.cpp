@@ -33,6 +33,7 @@ private slots:
     void title_followsDockWindowTitle();
     void agentButton_hiddenUntilPushed_thenNameThenSwitchTarget();
     void agentButton_clickAsksForMenu();
+    void reloadButton_followsTheAgentButton();
     void dockButtons_followFeatures();
     void closeButton_andMiddleClick_closeTheDock();
 };
@@ -48,8 +49,10 @@ QList<QToolButton *> chromeButtons(AiDockTitleBar &bar)
 {
     QList<QToolButton *> out;
     for (QToolButton *btn : bar.findChildren<QToolButton *>(Qt::FindDirectChildrenOnly)) {
-        if (btn->objectName() != QLatin1String(AiDockTitleBar::kAgentButtonName))
+        if (btn->objectName() != QLatin1String(AiDockTitleBar::kAgentButtonName)
+            && btn->objectName() != QLatin1String(AiDockTitleBar::kReloadButtonName)) {
             out.append(btn);
+        }
     }
     return out; // float, close
 }
@@ -103,6 +106,30 @@ void TestAiDockTitleBar::agentButton_clickAsksForMenu()
     QSignalSpy menu(&bar, &AiDockTitleBar::agentMenuRequested);
     agentButton(bar)->click();
     QCOMPARE(menu.count(), 1);
+}
+
+void TestAiDockTitleBar::reloadButton_followsTheAgentButton()
+{
+    QDockWidget dock;
+    AiDockTitleBar bar(&dock);
+    auto *reload = bar.findChild<QToolButton *>(QLatin1String(AiDockTitleBar::kReloadButtonName));
+    QVERIFY(reload);
+    QVERIFY(reload->isHidden()); // no agent yet
+
+    AiDockTitleBar::AgentButton button;
+    button.name = QStringLiteral("CC nullmastermind");
+    bar.setAgentButton(button);
+    QVERIFY(!reload->isHidden());
+    QVERIFY(reload->isEnabled());
+    QSignalSpy asked(&bar, &AiDockTitleBar::reloadRequested);
+    reload->click();
+    QCOMPARE(asked.count(), 1);
+
+    button.switchingTo = button.name;
+    button.reloading = true;
+    bar.setAgentButton(button);
+    QVERIFY(!reload->isEnabled());
+    QVERIFY(bar.agentButtonText().startsWith(QStringLiteral("↻ CC nullmastermind")));
 }
 
 void TestAiDockTitleBar::dockButtons_followFeatures()

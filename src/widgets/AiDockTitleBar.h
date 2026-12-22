@@ -29,8 +29,9 @@ class QLabel;
 class QToolButton;
 
 // Title bar of an AI project dock: the dock title, the open session's agent
-// button (Switch agent), then float and close like Qt's own title bar. A pure
-// view: the dock pushes the agent and shows the menu on agentMenuRequested.
+// button (Switch agent) and its reload button, then float and close like Qt's
+// own title bar. A pure view: the dock pushes the agent, shows the menu on
+// agentMenuRequested and reloads on reloadRequested.
 // Mouse presses it does not use fall through to the dock (drag to move,
 // double-click to float); a middle click closes the dock like the native bar.
 class AiDockTitleBar : public QWidget
@@ -39,13 +40,16 @@ class AiDockTitleBar : public QWidget
 
 public:
     static constexpr char kAgentButtonName[] = "nn_aiAgentButton";
+    static constexpr char kReloadButtonName[] = "nn_aiReloadButton";
 
     struct AgentButton
     {
-        QString name;        // configured agent name; empty hides the button
+        QString name;        // configured agent name; empty hides both buttons
         QIcon icon;
         QString tooltip;
         QString switchingTo; // Switch agent in progress: reads "→ name…"
+        bool reloading = false; // switchingTo is a reload: reads "↻ name…"
+        QIcon reloadIcon;
     };
 
     explicit AiDockTitleBar(QDockWidget *dock);
@@ -58,6 +62,7 @@ public:
 
 signals:
     void agentMenuRequested(const QPoint &globalPos);
+    void reloadRequested();
 
 protected:
     void changeEvent(QEvent *event) override;
@@ -70,6 +75,7 @@ private:
     QDockWidget *m_dock = nullptr;
     QLabel *m_title = nullptr;
     QToolButton *m_agentButton = nullptr;
+    QToolButton *m_reloadButton = nullptr;
     QToolButton *m_floatButton = nullptr;
     QToolButton *m_closeButton = nullptr;
     AgentButton m_agent;
