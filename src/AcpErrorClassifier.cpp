@@ -43,6 +43,7 @@ AcpErrorKind classify(const QString &message)
     if (contains(lower, "authentication required")
         || contains(lower, "not logged in")
         || contains(lower, "login required")
+        || contains(lower, "log in to muse")
         || contains(lower, "unauthorized")) {
         return AcpErrorKind::AuthRequired;
     }

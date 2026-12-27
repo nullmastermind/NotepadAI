@@ -55,7 +55,7 @@ void SshAcpProcessChannel::start()
                            QStringLiteral("No SSH connection for remote agent"));
         return;
     }
-    const QString command = buildRemoteCommand(m_workingDirectory, m_command, m_args);
+    const QString command = buildRemoteCommand(m_workingDirectory, m_command, m_args, m_assignments);
     // Open the exec channel with NO one-shot stdin payload — the session feeds
     // frames incrementally via write()/execWrite over the channel's lifetime.
     m_reqId = m_host->execStart(command, QByteArray());

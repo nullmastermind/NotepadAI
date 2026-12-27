@@ -123,6 +123,7 @@ void AcpAgentRegistry::load()
                 if (def.id.isEmpty()) {
                     continue;
                 }
+                splitCommandLine(def);
                 m_agents.append(def);
             }
             return;
@@ -216,6 +217,7 @@ bool AcpAgentRegistry::addAgent(const AcpAgentDefinition &def)
     }
     AcpAgentDefinition copy = def;
     copy.builtin = false;
+    splitCommandLine(copy);
     m_agents.append(copy);
     persistUserAgents();
     emit changed();
@@ -233,6 +235,7 @@ bool AcpAgentRegistry::updateAgent(const AcpAgentDefinition &def)
         }
         AcpAgentDefinition copy = def;
         copy.builtin = false;
+        splitCommandLine(copy);
         m_agents[i] = copy;
         persistUserAgents();
         emit changed();

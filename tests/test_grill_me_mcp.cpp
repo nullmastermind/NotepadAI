@@ -101,6 +101,11 @@ void TestGrillMeMcp::listsGrillMeTool()
     QVERIFY(description.size() < 2000);
     QVERIFY(description.contains(QLatin1String("END YOUR TURN")));
     const QJsonObject schema = tool.value(QStringLiteral("inputSchema")).toObject();
+    // muse writes keys in alphabetical order: without this its default model
+    // starts with `title` and can no longer add `options`.
+    QVERIFY(schema.value(QStringLiteral("properties")).toObject().value(QStringLiteral("questions")).toObject()
+                .value(QStringLiteral("description")).toString()
+                .contains(QLatin1String("`options` and `recommended` come before `title` and `type`")));
     QCOMPARE(schema.value(QStringLiteral("required")).toArray(), QJsonArray{QStringLiteral("questions")});
 }
 
@@ -117,6 +122,7 @@ void TestGrillMeMcp::invalidCallNamesTheProblem()
     const QJsonObject reply = GrillMeMcp::handle(request(4, "tools/call", callParams(kInvalidArgs)));
     QVERIFY(resultIsError(reply));
     QVERIFY2(resultText(reply).contains(QLatin1String("options")), qPrintable(resultText(reply)));
+    QVERIFY(resultText(reply).endsWith(QLatin1String("before `title` and `type` in the question object.")));
 
     QJsonObject wrongTool = callParams(kValidArgs);
     wrongTool.insert(QStringLiteral("name"), QStringLiteral("other"));

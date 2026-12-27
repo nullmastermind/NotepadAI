@@ -57,6 +57,10 @@ public:
     ~SshAcpProcessChannel() override;
 
     void start() override;
+    // "NAME=value" variables the agent cannot run without. Before start(). The
+    // agent definition's own `env` is for this machine and is not sent.
+    void setAssignments(const QStringList &assignments) { m_assignments = assignments; }
+
     void write(const QByteArray &bytes) override;
     void kill() override;
     bool isRunning() const override { return m_running; }
@@ -111,15 +115,22 @@ public:
     //     instead of /dev/fd/N for portability (absent on minimal containers).
     // Once a branch is chosen, `exec` replaces the shell — no fallback can
     // fire after the agent starts.
+    // `assignments` ("NAME=value") are set for the agent through env(1).
     static QString buildRemoteCommand(const QString &cwd, const QString &command,
-                                      const QStringList &args)
+                                      const QStringList &args, const QStringList &assignments = {})
     {
         const QString qcmd = shellQuote(command);
         QString inner;
         if (!cwd.isEmpty()) {
             inner += QStringLiteral("cd ") + shellQuote(cwd) + QStringLiteral(" && ");
         }
-        inner += QStringLiteral("exec ") + qcmd;
+        inner += QStringLiteral("exec ");
+        if (!assignments.isEmpty()) {
+            inner += QStringLiteral("env ");
+            for (const QString &assignment : assignments)
+                inner += shellQuote(assignment) + QLatin1Char(' ');
+        }
+        inner += qcmd;
         for (const QString &arg : args) {
             inner += QLatin1Char(' ') + shellQuote(arg);
         }
@@ -146,6 +157,7 @@ private:
     QPointer<IAcpExecHost> m_host; // not owned
     QString m_command;
     QStringList m_args;
+    QStringList m_assignments;
     QString m_workingDirectory;
     quint64 m_reqId = 0; // 0 = not started / finished
     bool m_running = false;

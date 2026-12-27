@@ -148,6 +148,8 @@ qt_add_executable(NotepadAI
 	AcpAgentManager.cpp
 	AcpAgentIcons.cpp
 	AcpAgentRegistry.cpp
+	AcpMuse.cpp
+	AcpMuse.h
 	AcpCatchUp.cpp
 	AcpCatchUp.h
 	AcpConnection.cpp

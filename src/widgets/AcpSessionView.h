@@ -74,6 +74,7 @@ class QScrollArea;
 class QShortcut;
 class QTimer;
 class QToolButton;
+class QUrl;
 class QVBoxLayout;
 
 // The chat-view widget hosting an ACP session. Non-owning pointers; the
@@ -335,6 +336,7 @@ private slots:
     void onErrorOccurred(AcpErrorClassifier::AcpErrorKind kind, const QString &friendly);
     void onTurnStoppedAbnormally(const QString &stopReason);
     void onAuthenticationFinished(bool ok, const QString &error);
+    void onSignInLinkReceived(const QUrl &url, const QString &message);
     void onLogoutFinished(bool ok, const QString &error);
     // Session set up (new or resumed): sends a restored session's parked prompt.
     void onConnectionReady();

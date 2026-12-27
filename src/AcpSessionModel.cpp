@@ -1268,6 +1268,9 @@ void AcpSessionModel::noteSubagentActivity(const QString &parentToolCallId)
     auto it = m_toolCalls.find(parentToolCallId);
     if (it == m_toolCalls.end() || !isAsyncSubagentLaunch(it.value()))
         return;
+    // Still open: its own end is to come (muse reports it) and settles it.
+    if (!AcpProtocol::toolCallStatusIsTerminal(it.value().status))
+        return;
     m_liveAsyncSubagents.insert(parentToolCallId);
     it.value().backgroundRunning = true;
     emit toolCallAddedOrUpdated(parentToolCallId);

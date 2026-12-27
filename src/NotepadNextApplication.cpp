@@ -35,6 +35,8 @@
 #include "AcpAgentDefinition.h"
 #include "IAcpProcessChannel.h"
 #include "SshAcpProcessChannel.h"
+#include "AcpAgentRegistry.h"
+#include "AcpMuse.h"
 #include "SshConnectionExecHost.h"
 #include "PreviewTabManager.h"
 #include "preview/AssetPreviewTypes.h"
@@ -243,6 +245,11 @@ bool NotepadNextApplication::init()
         UserEnvironment::captureBaseline();
         AcpConnection::setBaseEnvironmentProvider(&UserEnvironment::current);
         aiAgentManager_ = new AcpAgentManager(settings, this);
+        // muse takes its effort on the command line: start with the saved one.
+        AcpConnection::setStartEffortProvider(
+            [registry = aiAgentManager_->registry()](const QString &agentId) {
+                return registry->agentPreference(agentId, AcpMuse::kEffortOptionId);
+            });
         aiAgentManager_->setScheduledNextFireProvider([](const QString &cron, qint64 fromMs) -> qint64 {
             const auto expr = CronExpression::parse(cron);
             if (!expr)
@@ -278,8 +285,13 @@ bool NotepadNextApplication::init()
                 // lifetime; the channel is created after the host so it is torn
                 // down first (its dtor cancels the exec op through the host).
                 auto *host = new SshConnectionExecHost(remoteCtx->connection(), parent);
-                return new SshAcpProcessChannel(host, agent.command, agent.args,
-                                                remoteCwd, parent);
+                auto *channel = new SshAcpProcessChannel(host, agent.command, agent.args,
+                                                         remoteCwd, parent);
+                if (AcpMuse::isMuseAgent(agent)) {
+                    channel->setAssignments({QString(AcpMuse::kAcpEnv) + QLatin1Char('=')
+                                             + agent.env.value(AcpMuse::kAcpEnv, AcpMuse::kAcpEnvValue)});
+                }
+                return channel;
             });
     }
 

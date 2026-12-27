@@ -219,6 +219,10 @@ void TestAcpRemoteTransport::command_emptyCwdSkipsCd()
     const QString cmd = SshAcpProcessChannel::buildRemoteCommand(
         QString(), QStringLiteral("agent"), {});
     QCOMPARE(directTier(cmd), QStringLiteral("exec 'agent'"));
+    // Variables the agent cannot run without (muse) go through env(1).
+    QCOMPARE(directTier(SshAcpProcessChannel::buildRemoteCommand(
+                 QString(), QStringLiteral("agent"), {QStringLiteral("acp")}, {QStringLiteral("A=on")})),
+             QStringLiteral("exec env 'A=on' 'agent' 'acp'"));
 }
 
 void TestAcpRemoteTransport::command_embeddedSingleQuoteEscaped()

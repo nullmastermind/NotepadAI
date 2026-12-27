@@ -32,6 +32,12 @@ Factory agents:
 - **Claude Code** via `npx -y @agentclientprotocol/claude-agent-acp@latest` (the default when no preferred agent is set, if it is still in the list).
 - **Codex** via `npx -y @zed-industries/codex-acp`.
 
+Agents that need no more than their command:
+
+- **Muse Code**: Command `muse`, Args `acp`. NotepadAI adds what it needs when it starts it: `MUSE_EXPERIMENTAL_ACP=on` and `--trust-workspace` (so the workspace's own muse rules, skills and MCP servers are active too). It runs in its default mode, "Allow all"; pick another one in the composer. Set the variable in **Env** or the flag in **Args** yourself to override them. Reasoning effort is a setting of the muse process: a change restarts it, keeping the conversation, with your next message.
+
+A whole command line typed as the Command with no Args (`muse acp`, `npx -y some-agent`) is split into both when saved.
+
 ## Runtime requirements
 
 - **Default Claude Code agent**: Node 18+ and `npx` on the user's `PATH`. The first launch downloads `@agentclientprotocol/claude-agent-acp@latest` (2-5 s spawn delay). Authentication uses `claude login` in a terminal; the agent surfaces "auth required" via stderr, which we classify as `AuthRequired` and display in the dock banner.

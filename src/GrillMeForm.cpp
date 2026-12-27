@@ -623,6 +623,12 @@ QJsonObject toolDefinition()
             {QStringLiteral("title"), str("Optional form title, e.g. \"Round 3\".")},
             {QStringLiteral("questions"), QJsonObject{
                 {QStringLiteral("type"), QStringLiteral("array")},
+                // muse decodes tool arguments with the keys in alphabetical
+                // order: a model that starts with `title` can never add
+                // `options` (muse-ember-1.1, the default, failed most calls).
+                {QStringLiteral("description"), QStringLiteral(
+                     "Write the keys of a question in alphabetical order (body, id, options, recommendation, "
+                     "recommended, title, type): `options` and `recommended` come before `title` and `type`.")},
                 {QStringLiteral("items"), question},
                 {QStringLiteral("minItems"), 1},
                 {QStringLiteral("maxItems"), kMaxQuestions},

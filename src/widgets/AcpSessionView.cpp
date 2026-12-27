@@ -50,6 +50,7 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QElapsedTimer>
 #include <QEvent>
@@ -88,6 +89,7 @@
 #include <QAction>
 #include <QFontMetrics>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -1051,6 +1053,8 @@ void AcpSessionView::wireSignals()
                 this, &AcpSessionView::onTurnStoppedAbnormally);
         connect(m_connection, &AcpConnection::authenticationFinished,
                 this, &AcpSessionView::onAuthenticationFinished);
+        connect(m_connection, &AcpConnection::signInLinkReceived,
+                this, &AcpSessionView::onSignInLinkReceived);
         connect(m_connection, &AcpConnection::logoutFinished,
                 this, &AcpSessionView::onLogoutFinished);
         // A restored session's first send waits for its agent to resume.
@@ -3557,6 +3561,16 @@ void AcpSessionView::onAuthenticationFinished(bool ok, const QString &error)
                           ? tr("Sign-in failed — try again or open Debug for details")
                           : tr("Sign-in failed — %1").arg(trimmed),
                       BannerKind::Error);
+}
+
+void AcpSessionView::onSignInLinkReceived(const QUrl &url, const QString &message)
+{
+    // The message may hold a code to enter: it stays until the sign-in ends.
+    const QString trimmed = message.trimmed();
+    setBanner(trimmed.isEmpty() ? tr("Signing in — complete authentication in your browser…") : trimmed,
+              BannerKind::Info);
+    setBannerAction(tr("Open link"), [url]() { QDesktopServices::openUrl(url); });
+    QDesktopServices::openUrl(url);
 }
 
 void AcpSessionView::onLogoutFinished(bool ok, const QString &error)

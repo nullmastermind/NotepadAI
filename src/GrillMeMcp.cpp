@@ -24,9 +24,14 @@ QJsonArray tools()
     return QJsonArray{GrillMeForm::toolDefinition()};
 }
 
+// Said again with an error: see the `questions` description in toolDefinition().
+constexpr QLatin1String kKeyOrderHint(
+    " Write `options` and `recommended` before `title` and `type` in the question object.");
+
 QString invalidInputText(const QString &reason)
 {
-    return QStringLiteral("Invalid grill_me ask input: %1. Fix it and call grill_me ask again.").arg(reason);
+    return QStringLiteral("Invalid grill_me ask input: %1. Fix it and call grill_me ask again.").arg(reason)
+        + kKeyOrderHint;
 }
 
 QJsonObject call(const QJsonObject &params)
@@ -77,7 +82,7 @@ function handle(m) {
   case "tools/call": {
     if (p.name !== CFG.tool.name) return reply(id, text("Unknown tool: " + p.name, true));
     const err = check(p.arguments);
-    return reply(id, err ? text("Invalid grill_me ask input: " + err + ". Fix it and call grill_me ask again.", true)
+    return reply(id, err ? text("Invalid grill_me ask input: " + err + ". Fix it and call grill_me ask again." + CFG.keyOrderHint, true)
                          : text(CFG.guide, false));
   }
   case "ping": return reply(id, {});
@@ -120,6 +125,7 @@ QString GrillMeMcp::nodeScript()
         {QStringLiteral("name"), QLatin1String(GrillMeForm::kServerName)},
         {QStringLiteral("tool"), GrillMeForm::toolDefinition()},
         {QStringLiteral("guide"), QLatin1String(kShownGuide)},
+        {QStringLiteral("keyOrderHint"), kKeyOrderHint},
         {QStringLiteral("max"), GrillMeForm::kMaxQuestions},
     };
     return QStringLiteral("\"use strict\";\nconst CFG = ")

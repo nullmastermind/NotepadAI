@@ -42,6 +42,7 @@
 #include <QTextStream>
 #include <QTime>
 #include <QTimer>
+#include <QUrl>
 #include <QUuid>
 
 #include <algorithm>
@@ -237,6 +238,10 @@ AcpConnection::AcpConnection(QObject *parent)
     m_commandTimer->setSingleShot(true);
     connect(m_commandTimer, &QTimer::timeout, this, &AcpConnection::onCommandTimer);
 
+    m_restartTimer = new QTimer(this);
+    m_restartTimer->setSingleShot(true);
+    connect(m_restartTimer, &QTimer::timeout, this, &AcpConnection::onRestartTimer);
+
     m_sessionBusyRetryTimer = new QTimer(this);
     m_sessionBusyRetryTimer->setSingleShot(true);
     connect(m_sessionBusyRetryTimer, &QTimer::timeout, this, [this]() {
@@ -289,6 +294,12 @@ AcpConnection::EnvironmentProvider &environmentProvider()
     static AcpConnection::EnvironmentProvider provider;
     return provider;
 }
+
+AcpConnection::StartEffortProvider &startEffortProvider()
+{
+    static AcpConnection::StartEffortProvider provider;
+    return provider;
+}
 } // namespace
 
 void AcpConnection::setBaseEnvironmentProvider(EnvironmentProvider provider)
@@ -300,6 +311,11 @@ QProcessEnvironment AcpConnection::baseEnvironment()
 {
     const EnvironmentProvider &provider = environmentProvider();
     return provider ? provider() : QProcessEnvironment::systemEnvironment();
+}
+
+void AcpConnection::setStartEffortProvider(StartEffortProvider provider)
+{
+    startEffortProvider() = std::move(provider);
 }
 
 QList<AcpConnection::PendingPrompt> AcpConnection::takePendingPrompts()
@@ -369,6 +385,26 @@ void AcpConnection::spawn(const AcpAgentDefinition &agent, const QString &workin
     m_dormant = false;
     m_resumePending = !m_resumeSessionId.isEmpty();
 
+    // A new process: nothing said to or by the one before it counts.
+    m_pending.clear();
+    m_pendingMethod.clear();
+    m_stdoutBuffer.clear();
+    m_stderrBuffer.clear();
+    m_toolCallInfo.clear();
+    m_museUpdates = {};
+    m_handshakeDone = false;
+    m_authenticating = false;
+    if (hostsEffort()) {
+        if (!m_wantedEffort) {
+            const StartEffortProvider &saved = startEffortProvider();
+            const QString effort = saved ? saved(agent.id) : QString();
+            m_wantedEffort = AcpMuse::isEffortTier(effort) ? effort : QString();
+        }
+        m_effort = *m_wantedEffort;
+    }
+    // m_agent stays what the user configured.
+    const AcpAgentDefinition started = AcpMuse::isMuseAgent(agent) ? AcpMuse::withDefaults(agent) : agent;
+
     // Working-dir identity for the path sandbox. For a remote workspace the path
     // lives on another machine, so a local QFileInfo::canonicalFilePath would
     // return empty / a wrong local path — keep it lexical instead (the remote
@@ -385,9 +421,11 @@ void AcpConnection::spawn(const AcpAgentDefinition &agent, const QString &workin
     }
 
     if (remote) {
-        spawnRemote(agent, workingDirectory);
+        AcpAgentDefinition remoteAgent = started;
+        remoteAgent.args += AcpMuse::effortArgs(m_effort, /*throughLauncher=*/false);
+        spawnRemote(remoteAgent, workingDirectory);
     } else {
-        spawnLocal(agent, workingDirectory);
+        spawnLocal(started, workingDirectory);
     }
 }
 
@@ -409,10 +447,13 @@ void AcpConnection::spawnLocal(const AcpAgentDefinition &agent, const QString &w
     if (resolved.isEmpty()) {
         resolved = agent.command;
     }
-    const auto argv = AcpProtocol::buildSpawnArgv(agent.command, agent.args, isPosix, resolved);
+    const bool throughLauncher = !resolved.endsWith(QLatin1String(".exe"), Qt::CaseInsensitive);
+    const auto argv = AcpProtocol::buildSpawnArgv(
+        agent.command, agent.args + AcpMuse::effortArgs(m_effort, throughLauncher), isPosix, resolved);
 #else
     const bool isPosix = true;
-    const auto argv = AcpProtocol::buildSpawnArgv(agent.command, agent.args, isPosix);
+    const auto argv = AcpProtocol::buildSpawnArgv(
+        agent.command, agent.args + AcpMuse::effortArgs(m_effort, /*throughLauncher=*/false), isPosix);
 #endif
 
     {
@@ -563,8 +604,11 @@ void AcpConnection::sendInitialize()
     params.insert(QStringLiteral("clientInfo"), client);
     QJsonObject specCaps;
     specCaps.insert(QStringLiteral("_meta"), AcpProtocol::clientCapabilitiesMeta());
-    // No `elicitation`: questions go through the grill_me MCP tool only, and
-    // without it claude-agent-acp drops AskUserQuestion.
+    // No `elicitation` form: questions go through the grill_me MCP tool only,
+    // and without it claude-agent-acp drops AskUserQuestion. muse sends its
+    // sign-in link as a `url` one (handleElicitation).
+    if (m_isMuse)
+        specCaps.insert(QStringLiteral("elicitation"), QJsonObject{{QStringLiteral("url"), QJsonObject{}}});
     params.insert(QStringLiteral("clientCapabilities"), specCaps);
 
     sendRequest(AcpProtocol::kMethodInitialize, params,
@@ -573,6 +617,7 @@ void AcpConnection::sendInitialize()
                         emitClassifiedError(rpcErrorMessage(error));
                         return;
                     }
+                    m_handshakeDone = true;
                     const QJsonObject r = result.toObject();
                     const QJsonObject agentObj = r.value(QStringLiteral("agentInfo")).toObject();
                     m_agentInfo.name = agentObj.value(QStringLiteral("name")).toString();
@@ -671,6 +716,13 @@ void AcpConnection::failResume(const QString &reason)
         return;
     m_resumePending = false;
     m_pendingPrompts.clear();
+    if (m_restart != Restart::None) {
+        // No process has the session open any more.
+        m_restart = Restart::None;
+        m_restartTimer->stop();
+        m_afterRestart.clear();
+        m_sessionId.clear();
+    }
     emit resumeFailed(reason.trimmed().isEmpty() ? tr("The agent could not resume the session")
                                                  : reason.trimmed());
 }
@@ -743,6 +795,7 @@ void AcpConnection::finishSessionSetup(const QJsonObject &r, const char *method)
         m.description = o.value(QStringLiteral("description")).toString();
         m_modes.append(m);
     }
+    const QString modeBefore = m_currentMode;
     m_currentMode = modesObj.contains(QStringLiteral("currentModeId"))
         ? modesObj.value(QStringLiteral("currentModeId")).toString()
         : r.value(QStringLiteral("currentMode")).toString();
@@ -766,22 +819,32 @@ void AcpConnection::finishSessionSetup(const QJsonObject &r, const char *method)
         ? modelsObj.value(QStringLiteral("currentModelId")).toString()
         : r.value(QStringLiteral("currentModel")).toString();
 
-    m_configOptions = parseConfigOptions(r.value(QStringLiteral("configOptions")).toArray());
+    m_configOptions = readConfigOptions(r.value(QStringLiteral("configOptions")).toArray());
     if (const auto tier = AcpProtocol::antigravityTierInfo(r.value(QStringLiteral("_meta")).toObject()))
         m_tierInfo = tier;
 
-    // Emit BEFORE flushing any prompts queued during session setup.
-    // The view applies the user's saved per-agent preferences
-    // (model/mode/effort) on this signal, dispatching the
-    // corresponding set_* requests synchronously. Flushing the
-    // pending prompts afterwards keeps those config requests
-    // ahead of the prompt on the wire, so the deferred prompt
-    // is processed with the user's saved selection rather than
-    // the agent's session defaults.
-    emit initialized(m_agentInfo, m_availableCommands,
-                     m_modes, m_currentMode,
-                     m_models, m_currentModel,
-                     m_configOptions);
+    if (m_restart != Restart::None) {
+        // The same session in a new process (restartForEffort): not a session
+        // setup, or the view would apply the agent's defaults over what the
+        // user chose here.
+        m_restart = Restart::None;
+        emit configOptionsUpdated(m_configOptions);
+        if (m_currentMode != modeBefore)
+            emit currentModeChanged(m_currentMode);
+        const auto changes = std::exchange(m_afterRestart, {});
+        for (const auto &change : changes)
+            change();
+    } else {
+        // Emit BEFORE flushing any prompts queued during session setup.
+        // The view applies the user's saved per-agent preferences
+        // (model/mode/effort) on this signal, dispatching the
+        // corresponding set_* requests synchronously. Flushing the
+        // pending prompts afterwards keeps those config requests
+        // ahead of the prompt on the wire, so the deferred prompt
+        // is processed with the user's saved selection rather than
+        // the agent's session defaults.
+        reemitInitialized();
+    }
 
     // Flush any prompts the user queued while session/new was
     // still in flight. Move the queue aside first so a
@@ -875,12 +938,17 @@ void AcpConnection::sendPrompt(const QString &text, const QList<QPair<QByteArray
     // The user may submit before `session/new` has returned; in that case
     // m_sessionId is still empty and sending now would produce a "Session not
     // found" error. Queue and flush from the session/new callback instead.
-    if (m_sessionId.isEmpty()) {
+    if (m_sessionId.isEmpty() || m_restart != Restart::None) {
         m_pendingPrompts.append({text, images});
         appendDebugLog(QStringLiteral("sendPrompt: deferred — session not yet established (queue=%1)")
                            .arg(m_pendingPrompts.size()));
         // A restored session's agent starts on its first prompt, whoever sends it.
         wake();
+        return;
+    }
+    if (effortRestartDue()) {
+        m_pendingPrompts.append({text, images});
+        restartForEffort();
         return;
     }
 
@@ -943,6 +1011,7 @@ void AcpConnection::dispatchSessionPrompt(const QString &text,
 
     sendRequest(AcpProtocol::kMethodSessionPrompt, params,
                 [this, text, images](const QJsonValue &result, const QJsonValue &error) {
+                    bool keepPermissions = false;
                     if (!error.isUndefined() && !error.isNull()) {
                         if (AcpProtocol::rpcErrorIsSessionBusy(error)) {
                             startSessionBusyRetry(text, images);
@@ -1007,9 +1076,15 @@ void AcpConnection::dispatchSessionPrompt(const QString &text,
                         // only when the next prompt starts). A cancelled turn's
                         // open calls are not running work.
                         if (m_openPrompts <= 1 && !wasCancelled) {
-                            markOpenToolCallsBackgrounded();
-                            if (!m_leftRunning.isEmpty())
-                                armCatchUp();
+                            if (m_isMuse) {
+                                settleOpenToolCalls();
+                                // A subagent that works on may be asking.
+                                keepPermissions = true;
+                            } else {
+                                markOpenToolCallsBackgrounded();
+                                if (!m_leftRunning.isEmpty())
+                                    armCatchUp();
+                            }
                             // Before promptEnded: the view decides on it whether
                             // the turn is over.
                             emitAsyncTasksIfChanged();
@@ -1020,7 +1095,7 @@ void AcpConnection::dispatchSessionPrompt(const QString &text,
                     // The turn's permission requests end with it: nothing reads
                     // their answer now (agy drops them itself). Requests of a
                     // later wake-up turn arrive after this reply.
-                    if (m_openPrompts <= 1)
+                    if (m_openPrompts <= 1 && !keepPermissions)
                         cancelAllPendingPermissions();
                     // session/prompt response is one request finishing. The turn
                     // stays open while other prompts (native /goal) are still out.
@@ -1074,6 +1149,7 @@ void AcpConnection::cancelPrompt()
     // A cancelled turn may never close its tool calls. Drop them so a wake-up
     // turn (no session/prompt to answer) can still end.
     m_openToolCalls.clear();
+    m_nextStepDue = false;
     if (m_commandWatch.turnEnded()) // agy kills them with the turn
         emit runningCommandsChanged();
     QJsonObject params;
@@ -1090,6 +1166,10 @@ void AcpConnection::cancelPrompt()
 
 void AcpConnection::setMode(const QString &id)
 {
+    if (m_restart != Restart::None) {
+        m_afterRestart.append([this, id]() { setMode(id); });
+        return;
+    }
     QJsonObject params;
     params.insert(QStringLiteral("sessionId"), m_sessionId);
     params.insert(QStringLiteral("modeId"), id);
@@ -1103,6 +1183,10 @@ void AcpConnection::setMode(const QString &id)
 
 void AcpConnection::setModel(const QString &id)
 {
+    if (m_restart != Restart::None) {
+        m_afterRestart.append([this, id]() { setModel(id); });
+        return;
+    }
     QJsonObject params;
     params.insert(QStringLiteral("sessionId"), m_sessionId);
     params.insert(QStringLiteral("modelId"), id);
@@ -1116,6 +1200,14 @@ void AcpConnection::setModel(const QString &id)
 
 void AcpConnection::setConfigOption(const QString &id, const QJsonValue &value)
 {
+    if (m_hostEffort && id == AcpMuse::kEffortOptionId) {
+        setHostEffort(value.toString());
+        return;
+    }
+    if (m_restart != Restart::None) {
+        m_afterRestart.append([this, id, value]() { setConfigOption(id, value); });
+        return;
+    }
     QJsonObject params;
     params.insert(QStringLiteral("sessionId"), m_sessionId);
     // Spec: configId. (Old field was `optionId`; agents validating against
@@ -1136,7 +1228,7 @@ void AcpConnection::setConfigOption(const QString &id, const QJsonValue &value)
                     const QJsonObject obj = result.toObject();
                     const QJsonValue opts = obj.value(QStringLiteral("configOptions"));
                     if (opts.isArray()) {
-                        m_configOptions = parseConfigOptions(opts.toArray());
+                        m_configOptions = readConfigOptions(opts.toArray());
                         emit configOptionsUpdated(m_configOptions);
                     }
                 });
@@ -1161,8 +1253,10 @@ void AcpConnection::authenticate(const QString &methodId)
         return;
     QJsonObject params;
     params.insert(QStringLiteral("methodId"), methodId);
+    m_authenticating = true;
     sendRequest(AcpProtocol::kMethodAuthenticate, params,
                 [this](const QJsonValue &, const QJsonValue &error) {
+                    m_authenticating = false;
                     if (!error.isUndefined() && !error.isNull()) {
                         const QString msg = rpcErrorMessage(error);
                         emit authenticationFinished(false, msg);
@@ -1254,6 +1348,8 @@ void AcpConnection::dispatchFrame(const QString &frame)
         if (cb) {
             cb(obj.value(QStringLiteral("result")), obj.value(QStringLiteral("error")));
         }
+        if (m_restart == Restart::Closing)
+            closeInputForRestart(/*force=*/false);
         return;
     }
     if (!hasId && hasMethod) {
@@ -1283,12 +1379,29 @@ void AcpConnection::handleInboundRequest(const QJsonValue &id, const QString &me
         handleRequestPermission(id, params,
                                 method == QLatin1String(AcpProtocol::kMethodSessionRequestPermission));
     } else if (method == QLatin1String(AcpProtocol::kMethodElicitationCreate)) {
-        // An empty success would be a malformed elicitation result.
-        sendErrorResponse(id, kJsonRpcMethodNotFound, QStringLiteral("Method not found: %1").arg(method));
+        handleElicitation(id, params);
     } else {
         // ext_method passthrough (and any other unknown method).
         handleExtMethod(id, params);
     }
+}
+
+void AcpConnection::handleElicitation(const QJsonValue &id, const QJsonObject &params)
+{
+    // Only the link of a sign-in the user just started: any other question goes
+    // through grill_me.
+    if (m_authenticating && params.value(QStringLiteral("mode")).toString() == QLatin1String("url")) {
+        const QUrl url(params.value(QStringLiteral("url")).toString(), QUrl::StrictMode);
+        if (url.isValid() && url.scheme() == QLatin1String("https") && !url.host().isEmpty()) {
+            sendResponse(id, QJsonObject{{QStringLiteral("action"), QStringLiteral("accept")}});
+            emit signInLinkReceived(url, params.value(QStringLiteral("message")).toString());
+            return;
+        }
+    }
+    // An empty success would be a malformed elicitation result.
+    sendErrorResponse(id, kJsonRpcMethodNotFound,
+                      QStringLiteral("Method not found: %1")
+                          .arg(QLatin1String(AcpProtocol::kMethodElicitationCreate)));
 }
 
 void AcpConnection::handleInboundNotification(const QString &method, const QJsonObject &params)
@@ -1304,6 +1417,19 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
         m_catchUp.replay.append(update);
         return;
     }
+    if (m_isMuse) {
+        const AcpMuse::UpdateAdapter::Result adapted = m_museUpdates.adapt(update);
+        for (const AcpMuse::UpdateAdapter::Step &step : adapted.steps)
+            applySessionUpdate(step.update, step.background);
+        for (const QJsonObject &job : adapted.jobs)
+            noteScheduledJobUpdate(job);
+        return;
+    }
+    applySessionUpdate(update, /*background=*/false);
+}
+
+void AcpConnection::applySessionUpdate(const QJsonObject &update, bool background)
+{
     const QString kind = update.value(QStringLiteral("sessionUpdate")).toString();
 
     if (kind == QLatin1String("agent_message_chunk")) {
@@ -1313,6 +1439,7 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
         if (text.isEmpty())
             return;
         m_promptProducedOutput = true;
+        m_nextStepDue = false;
         noteStreamingActivity();
         // A subagent's narration is not the agent's answer: its result comes
         // back through the Agent tool call, and its chunks would interleave
@@ -1329,6 +1456,7 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
         if (text.isEmpty())
             return;
         m_promptProducedOutput = true;
+        m_nextStepDue = false;
         noteStreamingActivity();
         if (!AcpProtocol::subagentParentToolCallId(update).isEmpty())
             return; // same as a subagent's message chunk
@@ -1336,7 +1464,9 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
         emit thoughtChunk(text, update.value(QStringLiteral("messageId")).toString());
     } else if (kind == QLatin1String("tool_call")) {
         m_promptProducedOutput = true;
-        noteStreamingActivity();
+        if (!background)
+            noteStreamingActivity();
+        noteToolCallInfo(update, /*started=*/true);
         AcpProtocol::AcpToolCall tc;
         tc.id = update.value(QStringLiteral("toolCallId")).toString();
         tc.title = update.value(QStringLiteral("title")).toString();
@@ -1370,11 +1500,14 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
         }
         noteScheduledJobUpdate(update);
         watchCommand(tc.id, tc.name, tc.status, tc.rawInput);
-        trackToolCallStatus(tc.id, tc.status.isEmpty() ? QStringLiteral("pending") : tc.status);
+        if (!background)
+            trackToolCallStatus(tc.id, tc.status.isEmpty() ? QStringLiteral("pending") : tc.status);
         emit toolCallReceived(tc);
     } else if (kind == QLatin1String("tool_call_update")) {
         m_promptProducedOutput = true;
-        noteStreamingActivity();
+        if (!background)
+            noteStreamingActivity();
+        noteToolCallInfo(update, /*started=*/false);
         AcpProtocol::AcpToolCallUpdate u;
         u.id = update.value(QStringLiteral("toolCallId")).toString();
         if (m_planToolCallIds.contains(u.id)
@@ -1418,7 +1551,12 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
             trackToolCallStatus(u.id, *u.status);
         } else if (st.isString()) {
             u.status = st.toString();
-            trackToolCallStatus(u.id, *u.status);
+            if (!background) {
+                m_nextStepDue = m_isMuse && !m_turnCancelled && AcpProtocol::toolCallStatusIsTerminal(*u.status);
+                trackToolCallStatus(u.id, *u.status);
+            }
+            else if (m_openToolCalls.remove(u.id)) // it goes on beside the turn
+                schedulePromptIdleEnd();
         }
         if (AcpProtocol::toolCallUpdateIsBackgrounded(update)
             || AcpProtocol::toolCallUpdateIsAsyncSubagentLaunch(update)
@@ -1513,7 +1651,7 @@ void AcpConnection::handleInboundNotification(const QString &method, const QJson
         m_currentMode = id;
         emit currentModeChanged(id);
     } else if (kind == QLatin1String("config_option_update")) {
-        m_configOptions = parseConfigOptions(update.value(QStringLiteral("configOptions")).toArray());
+        m_configOptions = readConfigOptions(update.value(QStringLiteral("configOptions")).toArray());
         emit configOptionsUpdated(m_configOptions);
     } else if (kind == QLatin1String("session_info_update")) {
         // Spec: `title` (a string, or null to clear it) and `updatedAt`. A key
@@ -1886,7 +2024,9 @@ void AcpConnection::handleRequestPermission(const QJsonValue &id,
     AcpProtocol::AcpPermissionRequest req;
     req.title = params.value(QStringLiteral("title")).toString();
     req.description = params.value(QStringLiteral("description")).toString();
-    const QJsonObject toolCall = params.value(QStringLiteral("toolCall")).toObject();
+    const QJsonObject toolCall = completedToolCall(params.value(QStringLiteral("toolCall")).toObject());
+    if (m_isMuse)
+        m_museUpdates.notePermissionAsked(toolCall.value(QStringLiteral("toolCallId")).toString());
     req.toolName = toolCall.value(QStringLiteral("name")).toString();
     req.toolKind = toolCall.value(QStringLiteral("kind")).toString();
     req.content = toolCall.value(QStringLiteral("content")).toArray();
@@ -1956,6 +2096,10 @@ void AcpConnection::respondToPermission(const QString &requestId, const QString 
         return;
     }
     cb(outcome, optionId);
+    // A muse subagent asked after the turn's own end: nothing else may follow
+    // that would end it.
+    if (m_isMuse)
+        schedulePromptIdleEnd();
     emit pendingPermissionsChanged();
 }
 
@@ -2008,6 +2152,21 @@ void AcpConnection::handleProcessFinished(int exitCode, QProcess::ExitStatus sta
                        .arg(exitCode)
                        .arg(status == QProcess::NormalExit ? QStringLiteral("normal")
                                                            : QStringLiteral("crash")));
+    if (!m_stopping && m_restart == Restart::Closing) {
+        respawn();
+        return;
+    }
+    if (!m_stopping && !m_handshakeDone && !m_effort.isEmpty() && !m_processFinished) {
+        // A muse that does not know the settings the effort is passed with.
+        appendDebugLog(QStringLiteral("effort: the agent did not start with it; starting without"));
+        m_effortRefused = true;
+        m_effort.clear();
+        m_wantedEffort = QString();
+        respawn();
+        return;
+    }
+    m_restartTimer->stop();
+    m_afterRestart.clear();
     cancelAllPendingPermissions();
     stopSessionBusyRetry();
     if (m_promptIdleEndTimer)
@@ -2064,6 +2223,7 @@ void AcpConnection::beginPrompt()
     m_turnHadOpenPrompt = false;
     m_promptProducedOutput = false;
     m_turnEndConfirmed = false;
+    m_nextStepDue = false;
     m_turnCancelled = false;
     m_processFinished = false;
     // A turn is running: its own promptEnded settles supervisors from here.
@@ -2103,6 +2263,7 @@ void AcpConnection::notePromptClosed()
         // The session/prompt result is the agent's own end-of-turn verdict;
         // tool calls it left unclosed (cancelled, backgrounded) are stale.
         m_openToolCalls.clear();
+        m_toolCallInfo.clear();
         if (m_commandWatch.turnEnded())
             emit runningCommandsChanged();
         schedulePromptIdleEnd();
@@ -2138,7 +2299,9 @@ void AcpConnection::schedulePromptIdleEnd(int delayMs)
         return;
     const int ms = delayMs >= 0
         ? delayMs
-        : (m_turnHadOpenPrompt ? kPromptIdleEndDelayMs : m_wakeIdleEndDelayMs);
+        : m_turnHadOpenPrompt ? kPromptIdleEndDelayMs
+        : m_nextStepDue       ? m_nextStepDelayMs
+                              : m_wakeIdleEndDelayMs;
     m_promptIdleEndTimer->start(ms);
 }
 
@@ -2292,8 +2455,154 @@ void AcpConnection::refreshAgentKind()
 {
     m_isAntigravity = isAntigravityAgent(m_agent)
         || m_agentInfo.name.startsWith(QLatin1String("Antigravity"), Qt::CaseInsensitive);
-    m_streamsOutsidePrompts = m_isAntigravity
-        && QVersionNumber::fromString(m_agentInfo.version) >= QVersionNumber(1, 6, 1);
+    m_isMuse = AcpMuse::isMuseAgent(m_agent)
+        || m_agentInfo.name.compare(QLatin1String("muse"), Qt::CaseInsensitive) == 0;
+    m_streamsOutsidePrompts = m_isMuse
+        || (m_isAntigravity
+            && QVersionNumber::fromString(m_agentInfo.version) >= QVersionNumber(1, 6, 1));
+}
+
+// ---------- Reasoning effort on the command line --------------------------
+
+bool AcpConnection::hostsEffort() const
+{
+    return !m_effortRefused && AcpMuse::isMuseAgent(m_agent);
+}
+
+QList<AcpProtocol::AcpConfigOption> AcpConnection::readConfigOptions(const QJsonArray &options)
+{
+    QList<AcpProtocol::AcpConfigOption> out = parseConfigOptions(options);
+    m_hostEffort = hostsEffort() && m_capabilities.sessionResume
+        && AcpMuse::addEffortOption(out, m_wantedEffort.value_or(QString()));
+    return out;
+}
+
+void AcpConnection::setHostEffort(const QString &effort)
+{
+    m_wantedEffort = AcpMuse::isEffortTier(effort) ? effort : QString();
+    for (AcpProtocol::AcpConfigOption &option : m_configOptions) {
+        if (option.id == AcpMuse::kEffortOptionId)
+            option.currentValue = m_wantedEffort->isEmpty() ? QString(AcpMuse::kEffortDefault) : *m_wantedEffort;
+    }
+    // Later, like an agent's answer: the caller may be handling initialized().
+    QTimer::singleShot(0, this, [this]() { emit configOptionsUpdated(m_configOptions); });
+}
+
+bool AcpConnection::effortRestartDue() const
+{
+    // Everything the agent runs or scheduled would die with its process.
+    return m_hostEffort && m_wantedEffort.value_or(QString()) != m_effort && !m_promptInFlight
+        && !m_stopping && m_channel && m_channel->isRunning() && !ownWorkPending()
+        && m_scheduledJobs.jobs().isEmpty() && m_pendingPermissions.isEmpty();
+}
+
+void AcpConnection::restartForEffort()
+{
+    appendDebugLog(QStringLiteral("effort: restarting the agent for \"%1\"")
+                       .arg(m_wantedEffort->isEmpty() ? QString(AcpMuse::kEffortDefault) : *m_wantedEffort));
+    m_restart = Restart::Closing;
+    m_restartInputClosed = false;
+    m_resumeSessionId = m_sessionId;
+    m_restartTimer->start(kStopGraceMs);
+    closeInputForRestart(/*force=*/false);
+}
+
+void AcpConnection::closeInputForRestart(bool force)
+{
+    // Answers still due (a model just set) come first: the agent saves what
+    // they changed with the session.
+    if (m_restartInputClosed || (!force && !m_pending.isEmpty()))
+        return;
+    m_restartInputClosed = true;
+    m_channel->closeInput();
+    if (!m_channel->isRunning()) // it reports no exit of its own
+        m_restartTimer->start(0);
+}
+
+void AcpConnection::onRestartTimer()
+{
+    if (m_restart != Restart::Closing)
+        return;
+    if (!m_restartInputClosed) {
+        m_restartTimer->start(kStopGraceMs);
+        closeInputForRestart(/*force=*/true);
+        return;
+    }
+    if (m_channel->isRunning()) {
+        m_restartTimer->start(kStopKillReportMs);
+        m_channel->kill();
+        return;
+    }
+    respawn();
+}
+
+void AcpConnection::respawn()
+{
+    m_restartTimer->stop();
+    if (m_restart == Restart::Closing)
+        m_restart = Restart::Starting;
+    if (IAcpProcessChannel *old = std::exchange(m_channel, nullptr)) {
+        old->disconnect(this);
+        old->deleteLater();
+    }
+    // By value: spawn() assigns both members.
+    const AcpAgentDefinition agent = m_agent;
+    const QString workingDir = m_workingDir;
+    spawn(agent, workingDir);
+}
+
+// ---------- Tool call bookkeeping -----------------------------------------
+
+void AcpConnection::noteToolCallInfo(const QJsonObject &update, bool started)
+{
+    const QString id = update.value(QStringLiteral("toolCallId")).toString();
+    if (AcpProtocol::toolCallStatusIsTerminal(update.value(QStringLiteral("status")).toString())) {
+        m_toolCallInfo.remove(id);
+        return;
+    }
+    if (started) {
+        m_toolCallInfo.insert(id, update); // shares the parsed frame
+        return;
+    }
+    const auto it = m_toolCallInfo.find(id);
+    if (it == m_toolCallInfo.end())
+        return;
+    static constexpr QLatin1String kKeys[] = {
+        QLatin1String("title"), QLatin1String("name"), QLatin1String("kind"), QLatin1String("rawInput"),
+        QLatin1String("locations"),
+    };
+    for (const QLatin1String key : kKeys) {
+        if (const QJsonValue value = update.value(key); !value.isUndefined() && !value.isNull())
+            it->insert(key, value);
+    }
+}
+
+QJsonObject AcpConnection::completedToolCall(QJsonObject toolCall) const
+{
+    if (toolCall.contains(QStringLiteral("title")) || toolCall.contains(QStringLiteral("rawInput")))
+        return toolCall;
+    const QString id = m_museUpdates.cardId(toolCall.value(QStringLiteral("toolCallId")).toString());
+    const QJsonObject known = m_toolCallInfo.value(id);
+    for (auto it = known.begin(); it != known.end(); ++it) {
+        if (!toolCall.contains(it.key()))
+            toolCall.insert(it.key(), it.value());
+    }
+    return toolCall;
+}
+
+void AcpConnection::settleOpenToolCalls()
+{
+    // Copy: a receiver may answer with traffic that touches the set.
+    const QHash<QString, QString> open = m_openToolCalls;
+    for (auto it = open.cbegin(); it != open.cend(); ++it) {
+        if (toolCallNotStarted(it.value()))
+            continue; // still waits for the user's permission
+        m_openToolCalls.remove(it.key());
+        AcpProtocol::AcpToolCallUpdate u;
+        u.id = it.key();
+        u.status = QStringLiteral("completed");
+        emit toolCallUpdated(u);
+    }
 }
 
 void AcpConnection::setCommandCheckMinutes(int minutes)

@@ -42,12 +42,14 @@
 #include "AcpAgentDefinition.h"
 #include "AcpCommandWatch.h"
 #include "AcpErrorClassifier.h"
+#include "AcpMuse.h"
 #include "AcpProtocol.h"
 #include "AcpScheduledJobs.h"
 
 Q_DECLARE_LOGGING_CATEGORY(lcAcp)
 
 class QTimer;
+class QUrl;
 class IAcpProcessChannel;
 
 namespace remote { class ExecutionContext; }
@@ -116,6 +118,10 @@ public:
     using EnvironmentProvider = std::function<QProcessEnvironment()>;
     static void setBaseEnvironmentProvider(EnvironmentProvider provider);
     static QProcessEnvironment baseEnvironment();
+    // The reasoning effort saved for an agent id, for one that takes it when it
+    // starts (muse, AcpMuse::effortArgs). Set once at startup.
+    using StartEffortProvider = std::function<QString(const QString &agentId)>;
+    static void setStartEffortProvider(StartEffortProvider provider);
     // The base environment this connection's local agent was started from;
     // baseEnvironment() when it was never started.
     QProcessEnvironment startEnvironment() const { return m_startEnv.value_or(baseEnvironment()); }
@@ -263,6 +269,7 @@ public:
 
     void setBackgroundWakeGraceMsForTest(int ms) { m_bgWakeGraceMs = ms; }
     void setWakeIdleEndDelayMsForTest(int ms) { m_wakeIdleEndDelayMs = ms; }
+    void setNextStepDelayMsForTest(int ms) { m_nextStepDelayMs = ms; }
     // Catch-up (AcpCatchUp): polling session/list for a turn no stream showed.
     bool catchUpArmed() const { return m_catchUp.armed; }
     void setCatchUpTimingForTest(int pollMs, int settleMs)
@@ -361,6 +368,9 @@ signals:
     // PromptResult returned a non-normal stopReason (`max_tokens`,
     // `max_turn_requests`, `refusal`).
     void turnStoppedAbnormally(const QString &stopReason);
+    // authenticate() needs the user in a browser: `message` says what to do
+    // there (it may hold a code to enter).
+    void signInLinkReceived(const QUrl &url, const QString &message);
     // Outcome of authenticate() / logout() RPC calls.
     void authenticationFinished(bool ok, const QString &error);
     void logoutFinished(bool ok, const QString &error);
@@ -418,6 +428,10 @@ private:
     void dispatchFrame(const QString &frame);
     void handleInboundRequest(const QJsonValue &id, const QString &method, const QJsonObject &params);
     void handleInboundNotification(const QString &method, const QJsonObject &params);
+    // One session/update. `background`: progress of work beside the turn, which
+    // neither starts a turn nor holds one open (AcpMuse).
+    void applySessionUpdate(const QJsonObject &update, bool background);
+    void handleElicitation(const QJsonValue &id, const QJsonObject &params);
 
     // Inbound request handlers.
     void handleFsReadTextFile(const QJsonValue &id, const QJsonObject &params);
@@ -455,6 +469,12 @@ private:
     // Daemon commands do not count: the agent does not wait for them.
     bool hasOpenWork() const;
     void trackToolCallStatus(const QString &toolCallId, const QString &status);
+    // A permission request may name its call by id only (muse): what the call
+    // itself said, for the prompt and the own-tool check.
+    void noteToolCallInfo(const QJsonObject &update, bool started);
+    QJsonObject completedToolCall(QJsonObject toolCall) const;
+    // muse: calls still open at a turn's end are a subagent's it lost track of.
+    void settleOpenToolCalls();
     // Tells the model that each still-open tool call outlived its turn (see the
     // session/prompt result): emits a `backgrounded` update per call.
     void markOpenToolCallsBackgrounded();
@@ -464,6 +484,18 @@ private:
     // Command check (AcpCommandWatch).
     bool isAntigravity() const { return m_isAntigravity; }
     void refreshAgentKind();
+
+    // Reasoning effort of an agent that takes it on its command line (muse):
+    // offered as a config option of ours. A new choice restarts the process
+    // (session/resume) before the next prompt that finds nothing running.
+    bool hostsEffort() const;
+    QList<AcpProtocol::AcpConfigOption> readConfigOptions(const QJsonArray &options);
+    void setHostEffort(const QString &effort);
+    bool effortRestartDue() const;
+    void restartForEffort();
+    void closeInputForRestart(bool force);
+    void onRestartTimer();
+    void respawn();
     void watchCommand(const QString &toolCallId, const QString &name, const QString &status,
                       const QJsonObject &rawInput);
     void rearmCommandTimer();
@@ -580,8 +612,24 @@ private:
     // recorded (gemini-4, 2026-11-16): wait well past that before settling.
     int m_catchUpSettleMs = 90000;
     bool m_isAntigravity = false;
-    // agy >= 1.6.1 sends what happens outside a session/prompt as it happens.
+    bool m_isMuse = false;
+    // agy >= 1.6.1 and muse send what happens outside a session/prompt as it
+    // happens.
     bool m_streamsOutsidePrompts = false;
+    AcpMuse::UpdateAdapter m_museUpdates;
+    QHash<QString, QJsonObject> m_toolCallInfo; // open calls, see completedToolCall
+    bool m_authenticating = false;
+
+    enum class Restart { None, Closing, Starting };
+    Restart m_restart = Restart::None;
+    bool m_restartInputClosed = false;
+    QTimer *m_restartTimer = nullptr;
+    QList<std::function<void()>> m_afterRestart; // settings changed meanwhile
+    bool m_hostEffort = false;    // the effort option shown is ours
+    bool m_effortRefused = false; // the agent does not start with one
+    bool m_handshakeDone = false; // this process answered `initialize`
+    QString m_effort;                      // this process's
+    std::optional<QString> m_wantedEffort; // the user's; "" = the agent's default
     AcpCommandWatch m_commandWatch;
     QTimer *m_commandTimer = nullptr;
     std::function<bool()> m_commandCheckHold;
@@ -639,6 +687,12 @@ private:
     // unconfirmed wake-up turns without splitting normal streaming pauses.
     static constexpr int kWakePromptIdleEndDelayMs = 3000;
     int m_wakeIdleEndDelayMs = kWakePromptIdleEndDelayMs;
+    // muse never confirms the end of a wake-up turn, but after a tool result
+    // its model always goes on, often later than the pause above (seen: 4.2 s
+    // for a short answer). Until it does, only this long silence ends the turn.
+    static constexpr int kMuseNextStepDelayMs = 30000;
+    int m_nextStepDelayMs = kMuseNextStepDelayMs;
+    bool m_nextStepDue = false;
     QTimer *m_promptIdleEndTimer = nullptr;
     QTimer *m_sessionBusyRetryTimer = nullptr;
     PendingPrompt m_busyRetryPrompt;

@@ -95,6 +95,25 @@ inline QStringList parseShellLikeArgs(const QString &text)
     return out;
 }
 
+// A whole command line typed as the command ("muse acp") with no arguments:
+// split it, or nothing would be found to run. A path keeps its spaces.
+inline void splitCommandLine(AcpAgentDefinition &def)
+{
+    if (!def.args.isEmpty())
+        return;
+    const QString line = def.command.trimmed();
+    qsizetype end = 0;
+    while (end < line.size() && !line.at(end).isSpace())
+        ++end;
+    if (end == line.size())
+        return;
+    const QString first = line.left(end);
+    if (first.contains(QLatin1Char('/')) || first.contains(QLatin1Char('\\')) || first.contains(QLatin1Char('"')))
+        return;
+    def.command = first;
+    def.args = parseShellLikeArgs(line.mid(end));
+}
+
 inline QJsonObject acpAgentDefinitionToJson(const AcpAgentDefinition &def)
 {
     QJsonObject obj;
